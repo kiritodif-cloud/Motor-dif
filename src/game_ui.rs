@@ -71,6 +71,14 @@ pub enum UiElement {
         width: f32,
         height: f32,
     },
+    Minimap {
+        id: String,
+        x: f32,
+        y: f32,
+        size: f32,
+        range: f32,
+        player_id: String,
+    },
 }
 
 impl UiElement {
@@ -83,6 +91,7 @@ impl UiElement {
             UiElement::Image { id, .. } => id,
             UiElement::Slot { id, .. } => id,
             UiElement::RttView { id, .. } => id,
+            UiElement::Minimap { id, .. } => id,
         }
     }
 }
@@ -220,6 +229,29 @@ pub fn render_declarative_ui(
     pending_clicks: &Arc<Mutex<Vec<String>>>,
     texture_cache: &mut HashMap<String, egui::TextureHandle>,
     rtt_registry: Option<&crate::renderer::RenderTargetRegistry>,
+) {
+    render_declarative_ui_with_effects(
+        ctx,
+        painter,
+        viewport_rect,
+        elements,
+        pending_clicks,
+        texture_cache,
+        rtt_registry,
+        None,
+    );
+}
+
+#[allow(deprecated)]
+pub fn render_declarative_ui_with_effects(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    elements: &[UiElement],
+    pending_clicks: &Arc<Mutex<Vec<String>>>,
+    texture_cache: &mut HashMap<String, egui::TextureHandle>,
+    rtt_registry: Option<&crate::renderer::RenderTargetRegistry>,
+    rtt_effects: Option<&HashMap<String, (String, f32)>>,
 ) {
     let painter = painter.with_clip_rect(viewport_rect);
     for elem in elements {
@@ -439,11 +471,127 @@ pub fn render_declarative_ui(
                 if let Some(rtt) = rtt_registry.and_then(|r| r.get(target_id)) {
                     if let Some(tid) = rtt.egui_texture_id {
                         let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
-                        painter.image(tid, rect, uv, Color32::WHITE);
+                        let tint = if let Some((eff, str_)) = rtt_effects.and_then(|m| m.get(target_id)) {
+                            match eff.as_str() {
+                                "night_vision" => Color32::from_rgb(110, (220.0 + 35.0 * str_.clamp(0.0, 1.0)) as u8, 120),
+                                "alert" => Color32::from_rgb(255, (140.0 * (1.0 - str_.clamp(0.0, 1.0))) as u8, (140.0 * (1.0 - str_.clamp(0.0, 1.0))) as u8),
+                                _ => Color32::WHITE,
+                            }
+                        } else {
+                            Color32::WHITE
+                        };
+                        painter.image(tid, rect, uv, tint);
+                    }
+                }
+                if let Some((eff, str_)) = rtt_effects.and_then(|m| m.get(target_id)) {
+                    let s = str_.clamp(0.0, 1.0);
+                    match eff.as_str() {
+                        "scanlines" | "night_vision" => {
+                            let alpha = (40.0 + 90.0 * s) as u8;
+                            let mut y_line = rect.min.y + 2.0;
+                            while y_line < rect.max.y {
+                                painter.line_segment(
+                                    [Pos2::new(rect.min.x, y_line), Pos2::new(rect.max.x, y_line)],
+                                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 20, 0, alpha)),
+                                );
+                                y_line += 4.0;
+                            }
+                        }
+                        "static" => {
+                            let t = ctx.input(|i| i.time);
+                            let alpha = (60.0 + 140.0 * s) as u8;
+                            for k in 0..18 {
+                                let h = ((t * 173.3 + k as f64 * 37.7).sin() * 43758.5453).fract().abs() as f32;
+                                let h2 = ((t * 91.1 + k as f64 * 53.3).cos() * 19341.123).fract().abs() as f32;
+                                let by = rect.min.y + h * rect.height();
+                                let bw = (0.15 + 0.45 * h2) * rect.width();
+                                let bx = rect.min.x + (h2 * 0.7) * (rect.width() - bw);
+                                painter.rect_filled(
+                                    Rect::from_min_size(Pos2::new(bx, by), Vec2::new(bw, 2.0)),
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgba_unmultiplied(210, 220, 230, alpha),
+                                );
+                            }
+                        }
+                        "alert" => {
+                            let pulse = (ctx.input(|i| i.time) * 6.0).sin().abs() as f32;
+                            let alpha = ((35.0 + 75.0 * pulse) * s) as u8;
+                            painter.rect_filled(rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(220, 20, 20, alpha));
+                        }
+                        _ => {}
                     }
                 }
                 painter.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, Color32::from_rgb(56, 189, 248)), StrokeKind::Outside);
             }
+            UiElement::Minimap { .. } => {}
+        }
+    }
+}
+
+pub fn render_minimap_overlays(
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    elements: &[UiElement],
+    nav_grid: &crate::nav::NavGrid,
+    entity_poses: &HashMap<String, ([f32; 3], [f32; 3])>,
+) {
+    for elem in elements {
+        if let UiElement::Minimap { x, y, size, range, player_id, .. } = elem {
+            let px = if *x < 0.0 { viewport_rect.max.x + *x } else { viewport_rect.min.x + *x };
+            let py = if *y < 0.0 { viewport_rect.max.y + *y } else { viewport_rect.min.y + *y };
+            let rect = Rect::from_min_size(Pos2::new(px, py), Vec2::new(*size, *size));
+            let center = rect.center();
+            let half = *size * 0.5;
+            let rng = range.max(5.0);
+            let scale = half / rng;
+
+            painter.rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(10, 16, 24, 210));
+            let (p_pos, _) = entity_poses.get(player_id).copied().unwrap_or(([0.0; 3], [0.0; 3]));
+            let clip_p = painter.with_clip_rect(rect);
+
+            let cs = nav_grid.cell_size;
+            let cell_px = (cs * scale).max(2.0);
+            for gz in 0..nav_grid.height {
+                for gx in 0..nav_grid.width {
+                    if nav_grid.is_blocked(gx, gz) {
+                        let (wx, wz) = nav_grid.grid_to_world(gx, gz);
+                        let dx = wx - p_pos[0];
+                        let dz = wz - p_pos[2];
+                        if dx.abs() <= rng && dz.abs() <= rng {
+                            let sx = center.x + dx * scale;
+                            let sy = center.y + dz * scale;
+                            clip_p.rect_filled(
+                                Rect::from_center_size(Pos2::new(sx, sy), Vec2::new(cell_px, cell_px)),
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(100, 116, 139, 175),
+                            );
+                        }
+                    }
+                }
+            }
+
+            for (eid, (epos, _)) in entity_poses {
+                if eid == player_id {
+                    continue;
+                }
+                let dx = epos[0] - p_pos[0];
+                let dz = epos[2] - p_pos[2];
+                if dx.abs() <= rng && dz.abs() <= rng {
+                    let sx = center.x + dx * scale;
+                    let sy = center.y + dz * scale;
+                    let col = if eid.contains("guard") || eid.contains("enemy") {
+                        Color32::from_rgb(239, 68, 68)
+                    } else if eid.contains("obj") || eid.contains("term") {
+                        Color32::from_rgb(250, 204, 21)
+                    } else {
+                        continue;
+                    };
+                    clip_p.circle_filled(Pos2::new(sx, sy), 3.0, col);
+                }
+            }
+
+            clip_p.circle_filled(center, 4.0, Color32::from_rgb(56, 189, 248));
+            painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.2, Color32::from_rgb(56, 189, 248)), StrokeKind::Outside);
         }
     }
 }

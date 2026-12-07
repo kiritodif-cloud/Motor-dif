@@ -1133,6 +1133,7 @@ mod tests {
                 roughness: 0.25,
                 normal_scale: 1.5,
                 emissive_intensity: 2.0,
+                subsurface_wrap: 0.0,
             }),
             script: None,
             physics: None,

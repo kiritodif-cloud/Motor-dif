@@ -44,12 +44,32 @@ pub fn compute_stereo_pan(sound_pos: [f32; 3], listener_pos: [f32; 3], listener_
     (left_gain, right_gain)
 }
 
+pub fn compute_stem_volumes(intensity: f32) -> [f32; 3] {
+    let x = intensity.clamp(0.0, 1.0);
+    let ambient = 1.0;
+    let tension = (x * 2.0).clamp(0.0, 1.0);
+    let action = ((x - 0.5) * 2.0).clamp(0.0, 1.0);
+    [ambient, tension, action]
+}
+
+#[derive(Default)]
+pub struct DynamicMusicMixer {
+    pub stem_sinks: Option<[Sink; 3]>,
+    pub active_track: Option<String>,
+    pub target_intensity: f32,
+    pub current_intensity: f32,
+    pub master_fade: f32,
+    pub fade_speed: f32,
+    pub stopping: bool,
+}
+
 pub struct AudioManager {
     stream_handle: Option<OutputStreamHandle>,
     music_sink: Option<Sink>,
     pub available: bool,
     pub bus_volumes: HashMap<String, f32>,
     pub current_music_intensity: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    pub dynamic_music: DynamicMusicMixer,
 }
 
 impl AudioManager {
@@ -64,6 +84,7 @@ impl AudioManager {
             available: false,
             bus_volumes,
             current_music_intensity: None,
+            dynamic_music: DynamicMusicMixer::default(),
         }
     }
 
@@ -89,6 +110,7 @@ impl AudioManager {
                     available: true,
                     bus_volumes,
                     current_music_intensity: None,
+                    dynamic_music: DynamicMusicMixer::default(),
                 },
             ),
             Ok(Err(e)) => {
@@ -320,9 +342,127 @@ impl AudioManager {
         Ok(intensity_handle)
     }
 
-    pub fn set_music_intensity(&self, intensity: f32) {
+    pub fn set_music_intensity(&mut self, intensity: f32) {
+        let clamped = intensity.clamp(0.0, 1.0);
+        self.dynamic_music.target_intensity = clamped;
         if let Some(handle) = &self.current_music_intensity {
-            handle.store(intensity.clamp(0.0, 1.0).to_bits(), std::sync::atomic::Ordering::Relaxed);
+            handle.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn play_dynamic_music(&mut self, track_name: &str, fade_sec: f32) -> Result<(), String> {
+        let clean = crate::path_safety::validate_name(track_name, &[])?;
+        self.stop_dynamic_music(0.0);
+
+        self.dynamic_music.active_track = Some(clean.clone());
+        self.dynamic_music.stopping = false;
+        self.dynamic_music.current_intensity = self.dynamic_music.target_intensity.clamp(0.0, 1.0);
+        if fade_sec <= 0.001 {
+            self.dynamic_music.master_fade = 1.0;
+            self.dynamic_music.fade_speed = 100.0;
+        } else {
+            self.dynamic_music.master_fade = 0.0;
+            self.dynamic_music.fade_speed = 1.0 / fade_sec.max(0.05);
+        }
+
+        if !self.available {
+            return Ok(());
+        }
+        let handle = match &self.stream_handle {
+            Some(h) => h,
+            None => return Ok(()),
+        };
+
+        let suffixes = ["ambient", "tension", "action"];
+        let mut decoders = Vec::with_capacity(3);
+        for suffix in suffixes {
+            let rel = format!("assets/audio/{}_{}.wav", clean, suffix);
+            let path = Path::new(&rel);
+            if !path.exists() {
+                return Err(format!("Dynamic music stem '{}' not found", rel));
+            }
+            let file = File::open(path).map_err(|e| format!("Failed to open '{}': {}", rel, e))?;
+            let reader = BufReader::new(file);
+            let dec = Decoder::new(reader).map_err(|e| format!("Failed to decode '{}': {}", rel, e))?;
+            decoders.push(dec);
+        }
+
+        let vols = compute_stem_volumes(self.dynamic_music.current_intensity);
+        let fade = self.dynamic_music.master_fade;
+        let s0 = Sink::try_new(handle).map_err(|e| format!("Failed to create ambient sink: {}", e))?;
+        let s1 = Sink::try_new(handle).map_err(|e| format!("Failed to create tension sink: {}", e))?;
+        let s2 = Sink::try_new(handle).map_err(|e| format!("Failed to create action sink: {}", e))?;
+
+        let mut it = decoders.into_iter();
+        let d0 = it.next().unwrap();
+        let d1 = it.next().unwrap();
+        let d2 = it.next().unwrap();
+
+        s0.pause();
+        s1.pause();
+        s2.pause();
+        s0.set_volume(self.compute_effective_volume(vols[0] * fade, "music"));
+        s1.set_volume(self.compute_effective_volume(vols[1] * fade, "music"));
+        s2.set_volume(self.compute_effective_volume(vols[2] * fade, "music"));
+        s0.append(d0.repeat_infinite());
+        s1.append(d1.repeat_infinite());
+        s2.append(d2.repeat_infinite());
+        s0.play();
+        s1.play();
+        s2.play();
+
+        self.dynamic_music.stem_sinks = Some([s0, s1, s2]);
+        Ok(())
+    }
+
+    pub fn stop_dynamic_music(&mut self, fade_sec: f32) {
+        if fade_sec <= 0.001 || !self.available || self.dynamic_music.stem_sinks.is_none() {
+            if let Some([s0, s1, s2]) = self.dynamic_music.stem_sinks.take() {
+                s0.stop();
+                s1.stop();
+                s2.stop();
+            }
+            self.dynamic_music.active_track = None;
+            self.dynamic_music.stopping = false;
+            self.dynamic_music.master_fade = 0.0;
+        } else {
+            self.dynamic_music.stopping = true;
+            self.dynamic_music.fade_speed = 1.0 / fade_sec.max(0.05);
+        }
+    }
+
+    pub fn update_dynamic_music(&mut self, dt: f32) {
+        if self.dynamic_music.active_track.is_none() && self.dynamic_music.stem_sinks.is_none() {
+            return;
+        }
+        let dt = dt.clamp(0.0, 0.25);
+        let alpha = (dt * 3.0).clamp(0.0, 1.0);
+        self.dynamic_music.current_intensity +=
+            (self.dynamic_music.target_intensity - self.dynamic_music.current_intensity) * alpha;
+
+        if self.dynamic_music.stopping {
+            self.dynamic_music.master_fade =
+                (self.dynamic_music.master_fade - dt * self.dynamic_music.fade_speed).max(0.0);
+            if self.dynamic_music.master_fade <= 0.0001 {
+                self.stop_dynamic_music(0.0);
+                return;
+            }
+        } else if self.dynamic_music.master_fade < 1.0 {
+            self.dynamic_music.master_fade =
+                (self.dynamic_music.master_fade + dt * self.dynamic_music.fade_speed).min(1.0);
+        }
+
+        let vols = compute_stem_volumes(self.dynamic_music.current_intensity);
+        let fade = self.dynamic_music.master_fade;
+        let eff = [
+            self.compute_effective_volume(vols[0] * fade, "music"),
+            self.compute_effective_volume(vols[1] * fade, "music"),
+            self.compute_effective_volume(vols[2] * fade, "music"),
+        ];
+        if let Some(sinks) = &self.dynamic_music.stem_sinks {
+            sinks[0].set_volume(eff[0]);
+            sinks[1].set_volume(eff[1]);
+            sinks[2].set_volume(eff[2]);
         }
     }
 
@@ -331,6 +471,7 @@ impl AudioManager {
             sink.stop();
         }
         self.current_music_intensity = None;
+        self.stop_dynamic_music(0.0);
     }
 
     pub fn play_tone(
@@ -591,6 +732,29 @@ mod tests {
         let (left_g, right_g) = compute_stereo_pan([0.0, 0.0, 5.0], listener, right_axis);
         assert_eq!(left_g, 1.0);
         assert_eq!(right_g, 1.0);
+    }
+
+    #[test]
+    fn test_dynamic_music_mixer_stems_and_cleanup() {
+        assert_eq!(compute_stem_volumes(0.0), [1.0, 0.0, 0.0]);
+        assert_eq!(compute_stem_volumes(0.5), [1.0, 1.0, 0.0]);
+        assert_eq!(compute_stem_volumes(1.0), [1.0, 1.0, 1.0]);
+
+        let (_, mut audio) = AudioManager::init();
+        assert!(audio.play_dynamic_music("../bad", 0.5).is_err());
+        assert!(audio.play_dynamic_music("cyber_theme", 0.5).is_ok());
+        assert_eq!(audio.dynamic_music.active_track.as_deref(), Some("cyber_theme"));
+
+        audio.set_music_intensity(1.0);
+        for _ in 0..30 {
+            audio.update_dynamic_music(0.1);
+        }
+        assert!(audio.dynamic_music.current_intensity > 0.95);
+        assert!((audio.dynamic_music.master_fade - 1.0).abs() < 1e-4);
+
+        audio.stop_music();
+        assert!(audio.dynamic_music.active_track.is_none());
+        assert_eq!(audio.dynamic_music.master_fade, 0.0);
     }
 }
 

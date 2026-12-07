@@ -151,6 +151,31 @@ pub enum McpCommand {
         color_tint: [f32; 4],
         respond_to: oneshot::Sender<Result<serde_json::Value, String>>,
     },
+    ModelerMeshOp {
+        operation: String,
+        recipe: Option<crate::modeler::ModelRecipe>,
+        width: f32,
+        iterations: u32,
+        smooth: bool,
+        params: serde_json::Value,
+        output_name: Option<String>,
+        respond_to: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    GeneratePbrTexture {
+        name: String,
+        preset: String,
+        base_color: [f32; 3],
+        seed: u32,
+        respond_to: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    GenerateMusicTrack {
+        name: String,
+        preset: String,
+        bpm: f32,
+        bars: u32,
+        seed: u32,
+        respond_to: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
     ForgeCreateMusic {
         preset: Option<String>,
         recipe: Option<crate::music_forge::MusicRecipe>,
@@ -197,6 +222,13 @@ pub enum McpCommand {
         depth_chunks: usize,
         seed: u64,
         terrain_type: String,
+        name: String,
+        respond_to: oneshot::Sender<Result<serde_json::Value, String>>,
+    },
+    ForgeCreateSmoothWorld {
+        width_chunks: i32,
+        depth_chunks: i32,
+        seed: u32,
         name: String,
         respond_to: oneshot::Sender<Result<serde_json::Value, String>>,
     },
@@ -394,7 +426,7 @@ fn sanitize_tool_paths(tool: &str, args: &mut Value) -> Result<(), String> {
         }
         "lint_lua" => sanitize_arg_field(args, tool, "path", true, &["lua"])?,
         "spawn_prefab" | "save_prefab" => sanitize_arg_field(args, tool, "name", false, &[])?,
-        "forge_bake_glb" | "forge_generate_terrain" | "forge_create_voxel_world" => {
+        "forge_bake_glb" | "forge_generate_terrain" | "forge_create_voxel_world" | "forge_create_smooth_world" => {
             sanitize_arg_field(args, tool, "output_name", false, &[])?;
             sanitize_arg_field(args, tool, "name", false, &[])?;
         }
@@ -789,6 +821,148 @@ pub async fn handle_jsonrpc(
                         }
                     },
                     {
+                        "name": "modeler_mesh_op",
+                        "description": "Aplica operadores de malla puros (mirror_x, bevel, subdivide, taper, bend, inset_extrude, sweep_tube, normalize, auto_uv, bake_ao, auto_smooth, weld, array_linear, array_radial, loft, decimate, sdf_boolean, run_pipeline) y hornea opcionalmente a .glb con material PBR",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "operation": { "type": "string", "enum": ["mirror_x", "bevel", "subdivide", "taper", "bend", "inset_extrude", "sweep_tube", "normalize", "auto_uv", "bake_ao", "auto_smooth", "weld", "array_linear", "array_radial", "loft", "decimate", "sdf_boolean", "taubin_smooth", "paint_gradient", "paint_sss_blush", "bake_ao_tinted", "run_pipeline"], "description": "Operador de malla" },
+                                "recipe": { "type": "object", "description": "Receta de modeler opcional (usa la activa si se omite; soporta global_modifiers y sdf_nodes)" },
+                                "width": { "type": "number", "description": "Ancho del biselado para 'bevel' (ej. 0.06)" },
+                                "iterations": { "type": "integer", "description": "Iteraciones para 'subdivide' (max 2)" },
+                                "smooth": { "type": "boolean", "description": "Suavizado para 'subdivide'" },
+                                "axis": { "type": "string", "description": "Eje principal ('x', 'y', 'z') para taper/bend/array_radial" },
+                                "bend_axis": { "type": "string", "description": "Eje hacia donde doblar en 'bend'" },
+                                "factor": { "type": "number", "description": "Factor de escala para 'taper'" },
+                                "angle_deg": { "type": "number", "description": "Angulo en grados para 'bend' o 'auto_smooth' (ej. 35)" },
+                                "normal_dir": { "type": "array", "items": { "type": "number" }, "description": "Direccion normal objetivo [x,y,z] para 'inset_extrude'" },
+                                "normal_threshold": { "type": "number", "description": "Umbral dot product (default 0.7)" },
+                                "inset_amount": { "type": "number", "description": "Fraccion de inset (0.02..0.92)" },
+                                "extrude_depth": { "type": "number", "description": "Profundidad de extrusion (+/-)" },
+                                "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } }, "description": "Puntos 3D [[x,y,z], ...] para 'sweep_tube'" },
+                                "radii": { "type": "array", "items": { "type": "number" }, "description": "Radios por punto para 'sweep_tube'" },
+                                "radial_segments": { "type": "integer", "description": "Segmentos radiales para 'sweep_tube'" },
+                                "rings": { "type": "array", "description": "Anillos de puntos 3D [[[x,y,z],...], ...] para 'loft'" },
+                                "closed_caps": { "type": "boolean", "description": "Tapas cerradas para 'loft'" },
+                                "count": { "type": "integer", "description": "Copias para 'array_linear' / 'array_radial'" },
+                                "offset": { "type": "array", "items": { "type": "number" }, "description": "Desplazamiento [x,y,z] para 'array_linear'" },
+                                "radius_offset": { "type": "number", "description": "Radio de orbita para 'array_radial'" },
+                                "epsilon": { "type": "number", "description": "Tolerancia de soldado para 'weld'" },
+                                "target_tris": { "type": "integer", "description": "Presupuesto objetivo de triangulos para 'decimate'" },
+                                "sdf_nodes": { "type": "array", "description": "Lista de SdfNodeDef para 'sdf_boolean'" },
+                                "resolution": { "type": "integer", "description": "Resolucion de malla SDF (default 28, max 48)" },
+                                "bounds": { "type": "number", "description": "Limites espaciales SDF (default 2.5)" },
+                                "target_height": { "type": "number", "description": "Altura Y objetivo en metros para 'normalize'" },
+                                "uv_scale": { "type": "number", "description": "Escala UV triplanar para 'auto_uv'" },
+                                "ao_strength": { "type": "number", "description": "Fuerza AO (0..1) para 'bake_ao'" },
+                                "bottom_darken": { "type": "number", "description": "Oscurecimiento vertical inferior (0..0.95) para 'bake_ao'" },
+                                "material": { "type": "object", "description": "Material PBR opcional (base_color, metallic, roughness, emissive, albedo_uri, normal_uri, roughness_uri) para hornear en .glb" },
+                                "output_name": { "type": "string", "description": "Nombre opcional para exportar a assets/models/<output_name>.glb" }
+                            },
+                            "required": ["operation"]
+                        }
+                    },
+                    {
+                        "name": "generate_pbr_texture",
+                        "description": "Genera mapas PBR repetibles 512x512 en CPU (_albedo.png, _normal.png Sobel, _roughness.png) dentro de assets/textures/",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Nombre base de los mapas (sin extension)" },
+                                "preset": { "type": "string", "enum": ["kevlar_tactical", "woven_fabric", "brushed_metal", "worn_concrete"], "description": "Preset procedural" },
+                                "base_color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Color base RGB [r, g, b] en 0..1" },
+                                "seed": { "type": "integer", "description": "Semilla determinista" }
+                            },
+                            "required": ["name", "preset"]
+                        }
+                    },
+                    {
+                        "name": "generate_music_track",
+                        "description": "Sintetiza 3 stems WAV sincronizados (_ambient, _tension, _action) en assets/audio/ con DSP puro en Rust (ADSR, low-pass, stereo delay)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Nombre base de la pista (sin extension)" },
+                                "preset": { "type": "string", "enum": ["cyber_surveillance", "cosmic_ambient", "industrial_boss", "tense_stealth"], "description": "Preset atmosferico" },
+                                "bpm": { "type": "number", "description": "Tempo en BPM (40..220, default segun preset)" },
+                                "bars": { "type": "integer", "description": "Cantidad de compases 4/4 (1..32, default 4)" },
+                                "seed": { "type": "integer", "description": "Semilla determinista" }
+                            },
+                            "required": ["name", "preset"]
+                        }
+                    },
+                    {
+                        "name": "generate_sfx",
+                        "description": "Sintetiza un efecto de sonido Foley .wav en assets/audio/ con DSP puro en CPU",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Nombre del archivo .wav (sin extension)" },
+                                "preset": { "type": "string", "enum": ["footstep_concrete", "footstep_metal", "door_hydraulic", "terminal_beep", "alarm_loop", "gunshot_suppressed", "glass_break"], "description": "Preset Foley" },
+                                "seed": { "type": "integer", "description": "Semilla para variacion" }
+                            },
+                            "required": ["name", "preset"]
+                        }
+                    },
+                    {
+                        "name": "audit_scene",
+                        "description": "Audita una escena JSON: entidades, luces, rutas faltantes, errores Lua (lint_lua) y alertas de presupuesto iGPU",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string", "description": "Ruta relativa en assets/ (ej. assets/panopticon.json)" }
+                            },
+                            "required": ["path"]
+                        }
+                    },
+                    {
+                        "name": "daw_create_project",
+                        "description": "Crea un proyecto Mini-DAW multipista editable (.daw.json en assets/audio/) y devuelve analisis inicial de mezcla",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string", "description": "Nombre del proyecto DAW (sin extension)" },
+                                "preset": { "type": "string", "enum": ["cyber_surveillance", "cosmic_ambient", "industrial_boss", "tense_stealth"], "description": "Preset base" },
+                                "bpm": { "type": "number", "description": "Tempo BPM (40..220)" },
+                                "bars": { "type": "integer", "description": "Compases 4/4 (1..32)" },
+                                "seed": { "type": "integer", "description": "Semilla" }
+                            },
+                            "required": ["name", "preset"]
+                        }
+                    },
+                    {
+                        "name": "daw_edit_track",
+                        "description": "Edita una pista de un proyecto Mini-DAW (volume, pan, mute, solo, cutoff_hz, sidechain_duck, eq, notes)",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_name": { "type": "string" },
+                                "track_id": { "type": "string", "description": "pad, bass, arp, drums" },
+                                "volume": { "type": "number" },
+                                "pan": { "type": "number" },
+                                "mute": { "type": "boolean" },
+                                "solo": { "type": "boolean" },
+                                "cutoff_hz": { "type": "number" },
+                                "sidechain_duck": { "type": "number" },
+                                "notes": { "type": "array", "description": "Opcional: reemplaza notas [{step, note_midi, length_steps, velocity}]" }
+                            },
+                            "required": ["project_name", "track_id"]
+                        }
+                    },
+                    {
+                        "name": "daw_analyze_mix",
+                        "description": "Renderiza el proyecto Mini-DAW, escucha la señal con FFT/RMS/Chromagram y devuelve MixAnalysisReport; opcionalmente aplica auto_mix y exporta 3 stems",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "project_name": { "type": "string" },
+                                "auto_mix": { "type": "boolean", "description": "Aplica EQ/sidechain/trim sugeridos y re-analiza" },
+                                "export_stems": { "type": "boolean", "description": "Exporta _ambient/_tension/_action.wav en assets/audio/" }
+                            },
+                            "required": ["project_name"]
+                        }
+                    },
+                    {
                         "name": "forge_capture_turnaround",
                         "description": "Posiciona la camara en angulos ortogonales/isometricos ('front', 'side', 'iso', 'top') y captura el viewport en PNG Base64",
                         "inputSchema": {
@@ -936,6 +1110,19 @@ pub async fn handle_jsonrpc(
                                 "seed": { "type": "number", "description": "Semilla para generacion procedural" },
                                 "terrain_type": { "type": "string", "description": "Tipo de terreno (ej. 'hills', 'plains', 'mountains')" },
                                 "name": { "type": "string", "description": "Nombre de guardado del mundo (por defecto 'voxel_world')" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "forge_create_smooth_world",
+                        "description": "Genera un mundo abierto Smooth Voxel (Surface Nets) con colinas orgánicas, cuevas 3D, biomas, agua translúcida y colisión trimesh en tiempo real",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "width_chunks": { "type": "number", "description": "Ancho en chunks (16m cada uno). Por defecto 6" },
+                                "depth_chunks": { "type": "number", "description": "Profundidad en chunks (16m cada uno). Por defecto 6" },
+                                "seed": { "type": "number", "description": "Semilla procedural" },
+                                "name": { "type": "string", "description": "Nombre del mundo (por defecto 'elysia')" }
                             }
                         }
                     },
@@ -2036,6 +2223,285 @@ pub async fn handle_jsonrpc(
                         )),
                     }
                 }
+                "modeler_mesh_op" => {
+                    let operation = match args.get("operation").and_then(|v| v.as_str()) {
+                        Some(op) if matches!(
+                            op.trim().to_lowercase().as_str(),
+                            "mirror_x" | "bevel" | "subdivide" | "taper" | "bend" | "inset_extrude" | "sweep_tube" | "normalize" | "auto_uv" | "bake_ao" | "auto_smooth" | "weld" | "array_linear" | "array_radial" | "loft" | "decimate" | "sdf_boolean" | "taubin_smooth" | "paint_gradient" | "paint_sss_blush" | "bake_ao_tinted" | "run_pipeline"
+                        ) => op.trim().to_lowercase(),
+                        _ => {
+                            let msg = mcp_param_error("modeler_mesh_op", "operation", r#"{"operation": "bevel", "width": 0.06}"#);
+                            return Some(JsonRpcResponse::error(id, -32602, msg));
+                        }
+                    };
+                    let recipe: Option<crate::modeler::ModelRecipe> = args.get("recipe").and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let width = args.get("width").and_then(|v| v.as_f64()).unwrap_or(0.06) as f32;
+                    let iterations = args.get("iterations").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                    let smooth = args.get("smooth").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let params = args.clone();
+                    let output_name = match args.get("output_name").and_then(|v| v.as_str()) {
+                        Some(raw) => match crate::path_safety::validate_name(raw, &[]) {
+                            Ok(clean) => Some(clean),
+                            Err(e) => return Some(JsonRpcResponse::error(id, -32602, e)),
+                        },
+                        None => None,
+                    };
+                    let (tx, rx) = oneshot::channel();
+                    if cmd_tx.send(McpCommand::ModelerMeshOp {
+                        operation, recipe, width, iterations, smooth, params, output_name, respond_to: tx
+                    }).await.is_err() {
+                        return Some(JsonRpcResponse::error(id, -32000, "Motor no disponible"));
+                    }
+                    match rx.await {
+                        Ok(Ok(val)) => Some(JsonRpcResponse::success(id, json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "data": val }))),
+                        Ok(Err(err)) => Some(JsonRpcResponse::error(id, -32000, err)),
+                        Err(_) => Some(JsonRpcResponse::error(id, -32000, "Timeout en modeler_mesh_op")),
+                    }
+                }
+                "generate_pbr_texture" => {
+                    let name = match args.get("name").and_then(|v| v.as_str()) {
+                        Some(raw) => match crate::path_safety::validate_name(raw, &[]) {
+                            Ok(clean) => clean,
+                            Err(e) => return Some(JsonRpcResponse::error(id, -32602, e)),
+                        },
+                        None => {
+                            let msg = mcp_param_error("generate_pbr_texture", "name", r#"{"name": "vest_kevlar", "preset": "kevlar_tactical"}"#);
+                            return Some(JsonRpcResponse::error(id, -32602, msg));
+                        }
+                    };
+                    let preset = args.get("preset").and_then(|v| v.as_str()).unwrap_or("worn_concrete").to_string();
+                    let base_color = if let Some(arr) = args.get("base_color").and_then(|v| v.as_array()) {
+                        if arr.len() >= 3 {
+                            [arr[0].as_f64().unwrap_or(0.5) as f32, arr[1].as_f64().unwrap_or(0.5) as f32, arr[2].as_f64().unwrap_or(0.5) as f32]
+                        } else { [0.5, 0.5, 0.5] }
+                    } else { [0.5, 0.5, 0.5] };
+                    let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42) as u32;
+                    let (tx, rx) = oneshot::channel();
+                    if cmd_tx.send(McpCommand::GeneratePbrTexture {
+                        name, preset, base_color, seed, respond_to: tx
+                    }).await.is_err() {
+                        return Some(JsonRpcResponse::error(id, -32000, "Motor no disponible"));
+                    }
+                    match rx.await {
+                        Ok(Ok(val)) => Some(JsonRpcResponse::success(id, json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "data": val }))),
+                        Ok(Err(err)) => Some(JsonRpcResponse::error(id, -32000, err)),
+                        Err(_) => Some(JsonRpcResponse::error(id, -32000, "Timeout en generate_pbr_texture")),
+                    }
+                }
+                "generate_music_track" => {
+                    let name = match args.get("name").and_then(|v| v.as_str()) {
+                        Some(raw) => match crate::path_safety::validate_name(raw, &[]) {
+                            Ok(clean) => clean,
+                            Err(e) => return Some(JsonRpcResponse::error(id, -32602, e)),
+                        },
+                        None => {
+                            let msg = mcp_param_error("generate_music_track", "name", r#"{"name": "panopticon_theme", "preset": "cyber_surveillance", "bpm": 118, "bars": 4}"#);
+                            return Some(JsonRpcResponse::error(id, -32602, msg));
+                        }
+                    };
+                    let preset = args.get("preset").and_then(|v| v.as_str()).unwrap_or("cyber_surveillance").to_string();
+                    let bpm = args.get("bpm").and_then(|v| v.as_f64()).unwrap_or(118.0) as f32;
+                    let bars = args.get("bars").and_then(|v| v.as_u64()).unwrap_or(4) as u32;
+                    let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42) as u32;
+                    let (tx, rx) = oneshot::channel();
+                    if cmd_tx.send(McpCommand::GenerateMusicTrack {
+                        name, preset, bpm, bars, seed, respond_to: tx
+                    }).await.is_err() {
+                        return Some(JsonRpcResponse::error(id, -32000, "Motor no disponible"));
+                    }
+                    match rx.await {
+                        Ok(Ok(val)) => Some(JsonRpcResponse::success(id, json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "data": val }))),
+                        Ok(Err(err)) => Some(JsonRpcResponse::error(id, -32000, err)),
+                        Err(_) => Some(JsonRpcResponse::error(id, -32000, "Timeout en generate_music_track")),
+                    }
+                }
+                "generate_sfx" => {
+                    let name = match args.get("name").and_then(|v| v.as_str()) {
+                        Some(raw) => match crate::path_safety::validate_name(raw, &[]) {
+                            Ok(clean) => clean,
+                            Err(e) => return Some(JsonRpcResponse::error(id, -32602, e)),
+                        },
+                        None => {
+                            let msg = mcp_param_error("generate_sfx", "name", r#"{"name": "step_1", "preset": "footstep_concrete"}"#);
+                            return Some(JsonRpcResponse::error(id, -32602, msg));
+                        }
+                    };
+                    let preset = args.get("preset").and_then(|v| v.as_str()).unwrap_or("terminal_beep");
+                    let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42) as u32;
+                    match crate::sfx_gen::generate_sfx_wav(&name, preset, seed) {
+                        Ok(res) => {
+                            let val = serde_json::to_value(&res).unwrap_or_default();
+                            Some(JsonRpcResponse::success(id, json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "data": val })))
+                        }
+                        Err(e) => Some(JsonRpcResponse::error(id, -32000, e)),
+                    }
+                }
+                "audit_scene" => {
+                    let raw_path = match args.get("path").and_then(|v| v.as_str()) {
+                        Some(p) => p,
+                        None => {
+                            let msg = mcp_param_error("audit_scene", "path", r#"{"path": "assets/scene.json"}"#);
+                            return Some(JsonRpcResponse::error(id, -32602, msg));
+                        }
+                    };
+                    let rel = if raw_path.starts_with("assets/") || raw_path.starts_with("assets\\") {
+                        raw_path.to_string()
+                    } else {
+                        format!("assets/{}", raw_path)
+                    };
+                    if let Err(e) = crate::path_safety::validate_relative(&rel, &["json"]) {
+                        return Some(JsonRpcResponse::error(id, -32602, e));
+                    }
+                    let safe = match crate::path_safety::resolve_relative(&rel) {
+                        Ok(p) => p,
+                        Err(e) => return Some(JsonRpcResponse::error(id, -32602, e)),
+                    };
+                    let raw_json = match std::fs::read_to_string(&safe) {
+                        Ok(s) => s,
+                        Err(e) => return Some(JsonRpcResponse::error(id, -32000, format!("No se pudo leer '{}': {}", rel, e))),
+                    };
+                    let scene: crate::assets::SceneDef = match serde_json::from_str(&raw_json) {
+                        Ok(s) => s,
+                        Err(e) => return Some(JsonRpcResponse::error(id, -32000, format!("JSON invalido: {}", e))),
+                    };
+                    let mut missing_assets: Vec<String> = Vec::new();
+                    let mut script_errors: Vec<serde_json::Value> = Vec::new();
+                    let mut warnings: Vec<String> = Vec::new();
+                    let mut light_count = 0usize;
+                    let mut checked_scripts = std::collections::HashSet::new();
+
+                    for ent in &scene.entities {
+                        if (ent.mesh.ends_with(".glb") || ent.mesh.ends_with(".gltf")) && !std::path::Path::new(&ent.mesh).exists() {
+                            missing_assets.push(format!("{}: mesh '{}'", ent.id, ent.mesh));
+                        }
+                        if let Some(tex) = &ent.texture {
+                            if !tex.is_empty() && !std::path::Path::new(tex).exists() {
+                                missing_assets.push(format!("{}: texture '{}'", ent.id, tex));
+                            }
+                        }
+                        if let Some(pl) = &ent.point_light {
+                            light_count += 1;
+                            if pl.radius > 45.0 {
+                                warnings.push(format!("Entity '{}' PointLight radius {:.1} > 45m", ent.id, pl.radius));
+                            }
+                        }
+                        if ent.spot_light.is_some() {
+                            light_count += 1;
+                        }
+                        if let Some(sp) = &ent.script {
+                            if !std::path::Path::new(sp).exists() {
+                                missing_assets.push(format!("{}: script '{}'", ent.id, sp));
+                            } else if checked_scripts.insert(sp.clone()) {
+                                if let Ok(src) = std::fs::read_to_string(sp) {
+                                    let diags = crate::lua_lint::lint_lua_source(&src);
+                                    let errs: Vec<_> = diags.iter().filter(|d| d.severity == "error").collect();
+                                    if !errs.is_empty() {
+                                        script_errors.push(json!({ "script": sp, "errors": errs.len() }));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if scene.entities.len() > 750 {
+                        warnings.push(format!("High entity count ({}) for iGPU budget; consider GPU instancing or decimate", scene.entities.len()));
+                    }
+                    if light_count > 16 {
+                        warnings.push(format!("{} dynamic lights (>16); light culling will keep nearest 16", light_count));
+                    }
+                    let ok = missing_assets.is_empty() && script_errors.is_empty();
+                    let report = json!({
+                        "ok": ok,
+                        "path": rel,
+                        "entity_count": scene.entities.len(),
+                        "light_count": light_count,
+                        "missing_assets": missing_assets,
+                        "script_errors": script_errors,
+                        "warnings": warnings,
+                    });
+                    Some(JsonRpcResponse::success(id, json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&report).unwrap_or_default() }], "data": report })))
+                }
+                "daw_create_project" => {
+                    let name = match args.get("name").and_then(|v| v.as_str()) {
+                        Some(raw) => match crate::path_safety::validate_name(raw, &[]) {
+                            Ok(clean) => clean,
+                            Err(e) => return Some(JsonRpcResponse::error(id, -32602, e)),
+                        },
+                        None => return Some(JsonRpcResponse::error(id, -32602, mcp_param_error("daw_create_project", "name", r#"{"name": "stage1", "preset": "cyber_surveillance"}"#))),
+                    };
+                    let preset = args.get("preset").and_then(|v| v.as_str()).unwrap_or("cyber_surveillance");
+                    let bpm = args.get("bpm").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let bars = args.get("bars").and_then(|v| v.as_u64()).unwrap_or(4) as u32;
+                    let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(42) as u32;
+                    let proj = crate::daw::DawProject::from_preset(&name, preset, bpm, bars, seed);
+                    if let Err(e) = proj.save_project() {
+                        return Some(JsonRpcResponse::error(id, -32000, e));
+                    }
+                    let (_, report) = proj.render_and_analyze();
+                    let val = json!({ "project": proj, "analysis": report });
+                    Some(JsonRpcResponse::success(id, json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "data": val })))
+                }
+                "daw_edit_track" => {
+                    let pname = match args.get("project_name").and_then(|v| v.as_str()) {
+                        Some(s) => s,
+                        None => return Some(JsonRpcResponse::error(id, -32602, "Falta project_name")),
+                    };
+                    let tid = match args.get("track_id").and_then(|v| v.as_str()) {
+                        Some(s) => s,
+                        None => return Some(JsonRpcResponse::error(id, -32602, "Falta track_id")),
+                    };
+                    let mut proj = match crate::daw::DawProject::load_project(pname) {
+                        Ok(p) => p,
+                        Err(e) => return Some(JsonRpcResponse::error(id, -32000, e)),
+                    };
+                    let Some(tr) = proj.tracks.iter_mut().find(|t| t.id == tid) else {
+                        return Some(JsonRpcResponse::error(id, -32602, format!("Pista '{}' no encontrada", tid)));
+                    };
+                    if let Some(v) = args.get("volume").and_then(|x| x.as_f64()) { tr.volume = (v as f32).clamp(0.0, 2.0); }
+                    if let Some(v) = args.get("pan").and_then(|x| x.as_f64()) { tr.pan = (v as f32).clamp(-1.0, 1.0); }
+                    if let Some(v) = args.get("mute").and_then(|x| x.as_bool()) { tr.mute = v; }
+                    if let Some(v) = args.get("solo").and_then(|x| x.as_bool()) { tr.solo = v; }
+                    if let Some(v) = args.get("cutoff_hz").and_then(|x| x.as_f64()) { tr.cutoff_hz = (v as f32).clamp(60.0, 16000.0); }
+                    if let Some(v) = args.get("sidechain_duck").and_then(|x| x.as_f64()) { tr.sidechain_duck = (v as f32).clamp(0.0, 0.9); }
+                    if let Some(notes_val) = args.get("notes") {
+                        if let Ok(notes) = serde_json::from_value::<Vec<crate::daw::NoteEvent>>(notes_val.clone()) {
+                            tr.notes = notes;
+                        }
+                    }
+                    if let Err(e) = proj.save_project() {
+                        return Some(JsonRpcResponse::error(id, -32000, e));
+                    }
+                    let val = json!({ "success": true, "project_name": pname, "track_id": tid });
+                    Some(JsonRpcResponse::success(id, json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "data": val })))
+                }
+                "daw_analyze_mix" => {
+                    let pname = match args.get("project_name").and_then(|v| v.as_str()) {
+                        Some(s) => s,
+                        None => return Some(JsonRpcResponse::error(id, -32602, "Falta project_name")),
+                    };
+                    let mut proj = match crate::daw::DawProject::load_project(pname) {
+                        Ok(p) => p,
+                        Err(e) => return Some(JsonRpcResponse::error(id, -32000, e)),
+                    };
+                    let do_auto = args.get("auto_mix").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let do_export = args.get("export_stems").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let report = if do_auto {
+                        let r = proj.auto_mix();
+                        let _ = proj.save_project();
+                        r
+                    } else {
+                        proj.render_and_analyze().1
+                    };
+                    let stems = if do_export {
+                        match proj.export_stems() {
+                            Ok(res) => Some(res),
+                            Err(e) => return Some(JsonRpcResponse::error(id, -32000, e)),
+                        }
+                    } else {
+                        None
+                    };
+                    let val = json!({ "analysis": report, "auto_mixed": do_auto, "stems": stems });
+                    Some(JsonRpcResponse::success(id, json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "data": val })))
+                }
                 "forge_create_music" => {
                     let preset = args
                         .get("preset")
@@ -2408,6 +2874,44 @@ pub async fn handle_jsonrpc(
                             -32000,
                             "Timeout al disparar VFX",
                         )),
+                    }
+                }
+                "forge_create_smooth_world" => {
+                    let width_chunks = args
+                        .get("width_chunks")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(6) as i32;
+                    let depth_chunks = args
+                        .get("depth_chunks")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(6) as i32;
+                    let seed = args.get("seed").and_then(|v| v.as_u64()).unwrap_or(4242) as u32;
+                    let name = args
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("elysia")
+                        .to_string();
+                    let (tx, rx) = oneshot::channel();
+                    if cmd_tx
+                        .send(McpCommand::ForgeCreateSmoothWorld {
+                            width_chunks,
+                            depth_chunks,
+                            seed,
+                            name,
+                            respond_to: tx,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Some(JsonRpcResponse::error(id, -32000, "Motor no disponible"));
+                    }
+                    match rx.await {
+                        Ok(Ok(val)) => Some(JsonRpcResponse::success(
+                            id,
+                            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }], "data": val }),
+                        )),
+                        Ok(Err(err)) => Some(JsonRpcResponse::error(id, -32000, err)),
+                        Err(_) => Some(JsonRpcResponse::error(id, -32000, "Timeout al generar mundo smooth voxel")),
                     }
                 }
                 "forge_create_voxel_world" => {

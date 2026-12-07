@@ -475,6 +475,26 @@ impl WorldSnapshotMessage {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct ProximityAudioMsg {
+    pub pos: [f32; 3],
+    pub max_dist: f32,
+    pub sound_or_tone: String,
+    pub freq: f32,
+    pub dur: f32,
+    pub vol: f32,
+}
+
+impl ProximityAudioMsg {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, bincode::Error> {
+        bincode::serialize(self)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, bincode::Error> {
+        bincode::deserialize(bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

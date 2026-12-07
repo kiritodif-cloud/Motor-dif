@@ -15,6 +15,11 @@ pub mod level_forge;
 pub mod lua_lint;
 pub mod mcp_server;
 pub mod modeler;
+pub mod pbr_gen;
+pub mod music_gen;
+pub mod sfx_gen;
+pub mod audio_analysis;
+pub mod daw;
 pub mod music_forge;
 pub mod nav;
 pub mod net;
@@ -32,6 +37,8 @@ pub mod tweens;
 pub mod ui_theme;
 pub mod vfx_forge;
 pub mod voxel_forge;
+pub mod smooth_voxel;
+pub mod vrm;
 
 use day_night::*;
 
@@ -193,6 +200,38 @@ pub struct EngineState {
     pub scene_path: String,
     pub forge_recipe: crate::modeler::ModelRecipe,
     pub forge_selected_part: Option<usize>,
+    pub forge_dirty: bool,
+    pub forge_wireframe: bool,
+    pub forge_quad_overlay: bool,
+    pub forge_clay_mode: bool,
+    pub forge_quad_wire_lines: Vec<([f32; 3], [f32; 3])>,
+    pub forge_isolate_selected: bool,
+    pub forge_stats: (usize, usize, [f32; 3]),
+    pub forge_undo_stack: Vec<crate::modeler::ModelRecipe>,
+    pub forge_redo_stack: Vec<crate::modeler::ModelRecipe>,
+    pub forge_selected_sdf: Option<usize>,
+    pub forge_submeshes: Vec<(String, Option<crate::glb_exporter::GlbMaterialDef>)>,
+    pub forge_studio_lighting: bool,
+    pub forge_sculpt_mode: bool,
+    pub forge_sculpt_brush: crate::modeler::SculptBrush,
+    pub forge_sculpt_radius: f32,
+    pub forge_sculpt_strength: f32,
+    pub forge_sculpt_symmetry: bool,
+    pub forge_sculpt_hover: Option<(Vec3, Vec3)>,
+    pub forge_sculpt_dragging: bool,
+    pub forge_sculpt_paint_color: [f32; 4],
+    pub forge_softbox_lighting: bool,
+    pub vrm_sys: crate::vrm::VrmRenderSystem,
+    pub lipsync: Option<crate::vrm::lipsync::MicrophoneLipsync>,
+    pub lipsync_devices: Vec<String>,
+    pub lipsync_selected_device: usize,
+    pub lipsync_error: Option<String>,
+    pub vmc_receiver: Option<crate::vrm::vmc_receiver::VmcReceiver>,
+    pub vmc_config: crate::vrm::vmc_receiver::VmcConfig,
+    pub vmc_port_input: String,
+    pub vmc_error: Option<String>,
+    pub webcam_tracker: Option<crate::vrm::webcam_tracker::WebcamTracker>,
+    pub vtuber_studio: crate::vrm::studio_ui::VtuberStudioState,
     pub play_mode: PlayMode,
     pub play_snapshot: Option<SceneDef>,
     pub gizmo_mode: GizmoMode,
@@ -229,6 +268,11 @@ pub struct EngineState {
     pub music_forge_recipe: crate::music_forge::MusicRecipe,
     pub music_forge_intensity: f32,
     pub music_forge_bake_name: String,
+    pub daw_project: daw::DawProject,
+    pub daw_last_report: Option<audio_analysis::MixAnalysisReport>,
+    pub fxaa_enabled: bool,
+    pub pp_saturation: f32,
+    pub pp_contrast: f32,
     pub show_level_forge_window: bool,
     pub level_forge_tab: usize,
     pub level_forge_terrain: crate::level_forge::TerrainRecipe,
@@ -254,6 +298,8 @@ pub struct EngineState {
     pub rtt_scheduler: renderer::RttScheduler,
     pub last_rtt_passes: usize,
     pub net: net::NetworkManager,
+    pub cam_spline: camera::CamSpline,
+    pub flycam_active: bool,
 
     // Mouse & Gizmo Interaction
     pub mouse_pos: [f32; 2],
@@ -401,6 +447,23 @@ impl EngineState {
         mcp_token: Option<String>,
         mcp_port: u16,
     ) -> Self {
+        #[cfg(target_os = "windows")]
+        if is_standalone_play {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetConsoleWindow() -> isize;
+            }
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
+            }
+            unsafe {
+                let hwnd = GetConsoleWindow();
+                if hwnd != 0 {
+                    ShowWindow(hwnd, 0);
+                }
+            }
+        }
         let size = window.inner_size();
         let aspect = size.width as f32 / size.height.max(1) as f32;
         let mut camera = Camera::new_3d(Vec3::new(0.0, 3.5, 9.0), Vec3::ZERO, aspect);
@@ -567,6 +630,13 @@ impl EngineState {
             }
         }
 
+        let vrm_sys = crate::vrm::VrmRenderSystem::new(
+            &gpu.device,
+            &gpu.camera_bind_group_layout,
+            &gpu.texture_bind_group_layout,
+            &gpu.lights_bind_group_layout,
+        );
+
         Self {
             window,
             gpu,
@@ -608,6 +678,38 @@ impl EngineState {
             scene_path: initial_scene_path.clone(),
             forge_recipe: crate::modeler::preset_spaceship(),
             forge_selected_part: None,
+            forge_dirty: true,
+            forge_wireframe: false,
+            forge_quad_overlay: false,
+            forge_clay_mode: false,
+            forge_quad_wire_lines: Vec::new(),
+            forge_isolate_selected: false,
+            forge_stats: (0, 0, [0.0; 3]),
+            forge_undo_stack: Vec::new(),
+            forge_redo_stack: Vec::new(),
+            forge_selected_sdf: None,
+            forge_submeshes: Vec::new(),
+            forge_studio_lighting: true,
+            forge_sculpt_mode: false,
+            forge_sculpt_brush: crate::modeler::SculptBrush::Grab,
+            forge_sculpt_radius: 0.18,
+            forge_sculpt_strength: 0.45,
+            forge_sculpt_symmetry: true,
+            forge_sculpt_hover: None,
+            forge_sculpt_dragging: false,
+            forge_sculpt_paint_color: [0.95, 0.55, 0.65, 1.0],
+            forge_softbox_lighting: false,
+            vrm_sys,
+            lipsync_devices: crate::vrm::lipsync::MicrophoneLipsync::list_input_devices(),
+            lipsync_selected_device: 0,
+            lipsync: None,
+            lipsync_error: None,
+            vmc_receiver: None,
+            vmc_config: crate::vrm::vmc_receiver::VmcConfig::default(),
+            vmc_port_input: "39539".to_string(),
+            vmc_error: None,
+            webcam_tracker: None,
+            vtuber_studio: crate::vrm::studio_ui::VtuberStudioState::default(),
 
             play_mode: if is_standalone_play {
                 PlayMode::Play
@@ -649,6 +751,11 @@ impl EngineState {
             music_forge_recipe: crate::music_forge::preset_space_ambient(),
             music_forge_intensity: 0.65,
             music_forge_bake_name: "cosmos_theme.wav".to_string(),
+            daw_project: daw::DawProject::from_preset("daw_track", "cyber_surveillance", 118.0, 4, 42),
+            daw_last_report: None,
+            fxaa_enabled: true,
+            pp_saturation: 1.06,
+            pp_contrast: 1.04,
             show_level_forge_window: false,
             level_forge_tab: 0,
             level_forge_terrain: crate::level_forge::TerrainRecipe::default(),
@@ -673,6 +780,8 @@ impl EngineState {
             rtt_scheduler: renderer::RttScheduler::new(2),
             last_rtt_passes: 0,
             net: net::NetworkManager::new(),
+            cam_spline: camera::CamSpline::default(),
+            flycam_active: false,
 
             mouse_pos: [0.0, 0.0],
             pointer_locked: false,
@@ -743,6 +852,7 @@ impl EngineState {
                                     .color(egui::Color32::from_rgb(142, 149, 165)),
                             );
                         });
+
                     });
                     ui.separator();
 
@@ -1143,6 +1253,333 @@ impl EngineState {
         }
     }
 
+    pub fn sync_dirty_smooth_chunks(&mut self) {
+        let (dirty, dirty_grass, unloaded): (Vec<(i32, i32)>, Vec<(i32, i32)>, Vec<(i32, i32)>) = {
+            if let Ok(mut lock) = self.lua_ctx.active_smooth_world.write() {
+                if let Some(world) = lock.as_mut() {
+                    if world.dirty_chunks.is_empty()
+                        && world.dirty_grass_chunks.is_empty()
+                        && world.unloaded_chunks.is_empty()
+                    {
+                        return;
+                    }
+                    (
+                        world.dirty_chunks.drain().collect(),
+                        world.dirty_grass_chunks.drain().collect(),
+                        world.unloaded_chunks.drain().collect(),
+                    )
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        };
+
+        // Despawn unloaded chunks and remove their Rapier colliders
+        if !unloaded.is_empty() {
+            let mut unload_ids = std::collections::HashSet::with_capacity(unloaded.len() * 3);
+            for (cx, cz) in &unloaded {
+                unload_ids.insert(format!("smooth_chunk_{}_{}", cx, cz));
+                unload_ids.insert(format!("smooth_water_{}_{}", cx, cz));
+                unload_ids.insert(format!("smooth_grass_{}_{}", cx, cz));
+            }
+            let mut to_despawn = Vec::new();
+            for r in self.world.iter() {
+                if let Some(m) = r.get::<&EntityMeta>() {
+                    if unload_ids.contains(&m.id) {
+                        to_despawn.push(r.entity());
+                    }
+                }
+            }
+            for ent in to_despawn {
+                let rb_handle = self.world.get::<&RigidBodyComponent>(ent).ok().map(|rb| rb.handle);
+                if let Some(handle) = rb_handle {
+                    self.physics.remove_body(handle);
+                }
+                let _ = self.world.despawn(ent);
+            }
+        }
+
+        let cam_cx = (self.camera.eye.x / 16.0).floor() as i32;
+        let cam_cz = (self.camera.eye.z / 16.0).floor() as i32;
+        let mut terrain_set: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+        for &k in &dirty {
+            terrain_set.insert(k);
+        }
+
+        let meshed: Vec<(i32, i32, crate::modeler::ForgeMesh, crate::modeler::ForgeMesh, crate::modeler::ForgeMesh)> = {
+            if let Ok(lock) = self.lua_ctx.active_smooth_world.read() {
+                if let Some(world) = lock.as_ref() {
+                    dirty
+                        .iter()
+                        .map(|&(cx, cz)| {
+                            let (o, w) = world.mesh_chunk(cx, cz);
+                            let dc = (cx - cam_cx).abs().max((cz - cam_cz).abs());
+                            let grass_grid = world.grass_lod.get(&(cx, cz)).copied().unwrap_or(
+                                if dc <= 2 { 52 } else if dc <= 4 { 24 } else { 12 }
+                            );
+                            let g = world.mesh_chunk_grass(cx, cz, grass_grid);
+                            (cx, cz, o, w, g)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+
+        let grass_only: Vec<(i32, i32, crate::modeler::ForgeMesh)> = {
+            if dirty_grass.is_empty() {
+                Vec::new()
+            } else if let Ok(lock) = self.lua_ctx.active_smooth_world.read() {
+                if let Some(world) = lock.as_ref() {
+                    dirty_grass
+                        .iter()
+                        .filter(|k| !terrain_set.contains(k))
+                        .map(|&(cx, cz)| {
+                            let dc = (cx - cam_cx).abs().max((cz - cam_cz).abs());
+                            let grass_grid = world.grass_lod.get(&(cx, cz)).copied().unwrap_or(
+                                if dc <= 2 { 52 } else if dc <= 4 { 24 } else { 12 }
+                            );
+                            (cx, cz, world.mesh_chunk_grass(cx, cz, grass_grid))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+
+        if meshed.is_empty() && grass_only.is_empty() {
+            return;
+        }
+
+        crate::smooth_voxel::ensure_smooth_world_assets();
+        self.gpu.get_or_load_texture("assets/textures/smooth_ground_albedo.png");
+        self.gpu.get_or_load_texture("assets/textures/smooth_ground_normal.png");
+        self.gpu.get_or_load_texture("assets/textures/smooth_ground_roughness.png");
+        self.gpu.get_or_load_texture("assets/textures/smooth_water_normal.png");
+
+        let had_meshed = !meshed.is_empty();
+        for (cx, cz, opaque_mesh, water_mesh, grass_mesh) in meshed {
+            let opaque_id = format!("smooth_chunk_{}_{}", cx, cz);
+            let water_id = format!("smooth_water_{}_{}", cx, cz);
+            let grass_id = format!("smooth_grass_{}_{}", cx, cz);
+
+            // Find existing chunk entities
+            let mut existing_opaque = None;
+            let mut existing_water = None;
+            let mut existing_grass = None;
+            for r in self.world.iter() {
+                if let Some(m) = r.get::<&EntityMeta>() {
+                    if m.id == opaque_id {
+                        existing_opaque = Some(r.entity());
+                    } else if m.id == water_id {
+                        existing_water = Some(r.entity());
+                    } else if m.id == grass_id {
+                        existing_grass = Some(r.entity());
+                    }
+                }
+            }
+
+            if let Some(ent) = existing_opaque {
+                let rb_handle = self.world.get::<&RigidBodyComponent>(ent).ok().map(|rb| rb.handle);
+                if let Some(handle) = rb_handle {
+                    self.physics.remove_body(handle);
+                    let _ = self.world.remove_one::<RigidBodyComponent>(ent);
+                }
+            }
+
+            if !opaque_mesh.positions.is_empty() && !opaque_mesh.indices.is_empty() {
+                self.gpu.insert_forge_mesh(&opaque_id, &opaque_mesh);
+                let tri_indices: Vec<[u32; 3]> = opaque_mesh
+                    .indices
+                    .chunks_exact(3)
+                    .map(|c| [c[0], c[1], c[2]])
+                    .collect();
+                let vert_vec3: Vec<Vec3> = opaque_mesh
+                    .positions
+                    .iter()
+                    .map(|p| Vec3::new(p[0], p[1], p[2]))
+                    .collect();
+                let tf = Transform::from_xyz(0.0, 0.0, 0.0);
+                let ent = existing_opaque.unwrap_or_else(|| self.world.reserve_entity());
+                let _ = self.world.insert(
+                    ent,
+                    (
+                        EntityMeta {
+                            id: opaque_id.clone(),
+                            name: opaque_id.clone(),
+                            parent: None,
+                        },
+                        tf,
+                        MeshRender {
+                            mesh_type: opaque_id.clone(),
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            texture: Some("assets/textures/smooth_ground_albedo.png".to_string()),
+                            emissive: 0.0,
+                            fresnel_color: None,
+                            fresnel_power: None,
+                            blend_mode: Some("opaque".to_string()),
+                            wireframe: None,
+                            uv_scroll: None,
+                            uv_scale: Some([1.0, 1.0]),
+                        },
+                        crate::ecs::PbrMaterial {
+                            normal_map: Some("assets/textures/smooth_ground_normal.png".to_string()),
+                            metallic_roughness_map: Some("assets/textures/smooth_ground_roughness.png".to_string()),
+                            emissive_map: None,
+                            metallic: 0.0,
+                            roughness: 0.88,
+                            normal_scale: 0.85,
+                            emissive_intensity: 0.0,
+                            subsurface_wrap: 0.0,
+                        },
+                    ),
+                );
+                if let Some(handle) = self.physics.add_trimesh_body(&tf, vert_vec3, tri_indices, false) {
+                    let _ = self.world.insert_one(ent, RigidBodyComponent { handle });
+                }
+            }
+
+            if !water_mesh.positions.is_empty() && !water_mesh.indices.is_empty() {
+                self.gpu.insert_forge_mesh(&water_id, &water_mesh);
+                let ent = existing_water.unwrap_or_else(|| self.world.reserve_entity());
+                let _ = self.world.insert(
+                    ent,
+                    (
+                        EntityMeta {
+                            id: water_id.clone(),
+                            name: water_id.clone(),
+                            parent: None,
+                        },
+                        Transform::from_xyz(0.0, 0.0, 0.0),
+                        MeshRender {
+                            mesh_type: water_id.clone(),
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            texture: None,
+                            emissive: 0.04,
+                            fresnel_color: Some([0.45, 0.90, 1.0]),
+                            fresnel_power: Some(2.6),
+                            blend_mode: Some("translucent".to_string()),
+                            wireframe: None,
+                            uv_scroll: Some([0.025, 0.018]),
+                            uv_scale: Some([1.0, 1.0]),
+                        },
+                        crate::ecs::PbrMaterial {
+                            normal_map: Some("assets/textures/smooth_water_normal.png".to_string()),
+                            metallic_roughness_map: None,
+                            emissive_map: None,
+                            metallic: 0.15,
+                            roughness: 0.12,
+                            normal_scale: 0.65,
+                            emissive_intensity: 0.0,
+                            subsurface_wrap: 0.0,
+                        },
+                    ),
+                );
+            }
+
+            if !grass_mesh.positions.is_empty() && !grass_mesh.indices.is_empty() {
+                self.gpu.insert_forge_mesh(&grass_id, &grass_mesh);
+                let ent = existing_grass.unwrap_or_else(|| self.world.reserve_entity());
+                let _ = self.world.insert(
+                    ent,
+                    (
+                        EntityMeta {
+                            id: grass_id.clone(),
+                            name: grass_id.clone(),
+                            parent: None,
+                        },
+                        Transform::from_xyz(0.0, 0.0, 0.0),
+                        MeshRender {
+                            mesh_type: grass_id.clone(),
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            texture: None,
+                            emissive: 0.0,
+                            fresnel_color: None,
+                            fresnel_power: None,
+                            blend_mode: Some("opaque".to_string()),
+                            wireframe: None,
+                            uv_scroll: Some([99.0, 0.0]),
+                            uv_scale: None,
+                        },
+                        crate::ecs::PbrMaterial {
+                            normal_map: None,
+                            metallic_roughness_map: None,
+                            emissive_map: None,
+                            metallic: 0.0,
+                            roughness: 0.72,
+                            normal_scale: 1.0,
+                            emissive_intensity: 0.0,
+                            subsurface_wrap: 1.0,
+                        },
+                    ),
+                );
+            }
+        }
+
+        // Update grass-only LOD chunks without touching terrain or physics
+        for (cx, cz, grass_mesh) in grass_only {
+            if grass_mesh.positions.is_empty() || grass_mesh.indices.is_empty() {
+                continue;
+            }
+            let grass_id = format!("smooth_grass_{}_{}", cx, cz);
+            let mut existing_grass = None;
+            for r in self.world.iter() {
+                if let Some(m) = r.get::<&EntityMeta>() {
+                    if m.id == grass_id {
+                        existing_grass = Some(r.entity());
+                        break;
+                    }
+                }
+            }
+            self.gpu.insert_forge_mesh(&grass_id, &grass_mesh);
+            let ent = existing_grass.unwrap_or_else(|| self.world.reserve_entity());
+            let _ = self.world.insert(
+                ent,
+                (
+                    EntityMeta {
+                        id: grass_id.clone(),
+                        name: grass_id.clone(),
+                        parent: None,
+                    },
+                    Transform::from_xyz(0.0, 0.0, 0.0),
+                    MeshRender {
+                        mesh_type: grass_id.clone(),
+                        color: [1.0, 1.0, 1.0, 1.0],
+                        texture: None,
+                        emissive: 0.0,
+                        fresnel_color: None,
+                        fresnel_power: None,
+                        blend_mode: Some("opaque".to_string()),
+                        wireframe: None,
+                        uv_scroll: Some([99.0, 0.0]),
+                        uv_scale: None,
+                    },
+                    crate::ecs::PbrMaterial {
+                        normal_map: None,
+                        metallic_roughness_map: None,
+                        emissive_map: None,
+                        metallic: 0.0,
+                        roughness: 0.72,
+                        normal_scale: 1.0,
+                        emissive_intensity: 0.0,
+                        subsurface_wrap: 1.0,
+                    },
+                ),
+            );
+        }
+        if had_meshed {
+            self.invalidate_physics_snapshot();
+        }
+    }
+
     /// Call after any structural or collider-level physics mutation so the
     /// Lua raycast snapshot is rebuilt on the next frame even if body poses
     /// and counts happen to stay identical.
@@ -1409,7 +1846,31 @@ impl EngineState {
             self.world.len()
         ));
 
+        self.ensure_editor_smooth_world_preview();
+
         Ok(())
+    }
+
+    pub fn ensure_editor_smooth_world_preview(&mut self) {
+        let is_smooth = self.scene_path.replace('\\', "/").ends_with("smooth_world.json")
+            || self.world.iter().any(|r| {
+                r.get::<&ScriptComponent>()
+                    .map(|s| s.path.contains("smooth_explorer"))
+                    .unwrap_or(false)
+            });
+        if is_smooth {
+            let mut world = crate::smooth_voxel::SmoothVoxelWorld::generate("elysia", 5, 5, 4242);
+            let keys: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
+            for k in keys {
+                world.dirty_chunks.insert(k);
+            }
+            if let Ok(mut lock) = self.lua_ctx.active_smooth_world.write() {
+                *lock = Some(world);
+            }
+            self.sync_dirty_smooth_chunks();
+        } else if let Ok(mut lock) = self.lua_ctx.active_smooth_world.write() {
+            *lock = None;
+        }
     }
 
     pub fn start_play_mode(&mut self) {
@@ -1465,6 +1926,7 @@ impl EngineState {
                 &snapshot,
                 &self.lua_ctx.active_voxel_world,
             );
+            self.ensure_editor_smooth_world_preview();
             self.logs
                 .push("Simulation stopped. Scene restored to initial snapshot.".to_string());
             self.add_toast(
@@ -1588,6 +2050,1005 @@ impl EngineState {
             format!("Spawned '{}'", id),
             egui::Color32::from_rgb(56, 189, 248),
         );
+    }
+
+    pub fn enable_vtuber_studio(&mut self) {
+        self.vtuber_studio.enabled = true;
+        self.vtuber_studio.refresh_webcams();
+        self.vtuber_studio.mic_devices = self.lipsync_devices.clone();
+        self.vtuber_studio.selected_mic_index = self.lipsync_selected_device;
+
+        let mut startup_actions = Vec::new();
+        if let Some(prefs) = crate::vrm::studio_ui::load_vtuber_prefs() {
+            use crate::vrm::studio_ui::{BgPreset, PerfPreset, StudioAction};
+            let perf = match prefs.perf_preset.as_str() {
+                "UltraBajo" => PerfPreset::UltraBajo,
+                "AltaCalidad" => PerfPreset::AltaCalidad,
+                "Personalizado" => PerfPreset::Personalizado,
+                _ => PerfPreset::Equilibrado,
+            };
+            self.vtuber_studio.apply_perf_preset(perf);
+            if perf == PerfPreset::Personalizado {
+                self.vtuber_studio.target_fps = prefs.target_fps;
+                self.vtuber_studio.shadows_enabled = prefs.shadows_enabled;
+                self.vtuber_studio.outlines_enabled = prefs.outlines_enabled;
+                self.vtuber_studio.spring_half_rate = prefs.spring_half_rate;
+                self.vtuber_studio.webcam_config.target_fps = prefs.tracking_fps.max(10);
+            }
+            self.vrm_sys.outlines_enabled = self.vtuber_studio.outlines_enabled;
+
+            if let Some(cam_name) = &prefs.camera_name {
+                if let Some(w) = self.vtuber_studio.webcams.iter().find(|w| &w.name == cam_name) {
+                    self.vtuber_studio.webcam_config.camera_index = w.index;
+                }
+            }
+            self.vtuber_studio.webcam_config.mirror_horizontal = prefs.mirror_horizontal;
+            self.vtuber_studio.webcam_config.head_sensitivity = prefs.head_sensitivity;
+            self.vtuber_studio.webcam_config.blink_threshold = prefs.blink_threshold;
+            self.vtuber_studio.webcam_config.smoothing_cutoff = prefs.smoothing_cutoff;
+            self.vtuber_studio.webcam_config.drive_mouth_from_webcam = prefs.drive_mouth_from_webcam;
+            self.vtuber_studio.webcam_config.hand_tracking_enabled = prefs.hand_tracking_enabled;
+            self.vtuber_studio.show_cam_preview = prefs.show_cam_preview;
+
+            if let Some(mic_name) = &prefs.mic_name {
+                if let Some(idx) = self.lipsync_devices.iter().position(|m| m == mic_name) {
+                    self.lipsync_selected_device = idx;
+                    self.vtuber_studio.selected_mic_index = idx;
+                }
+            }
+            self.vtuber_studio.lipsync_config.enabled = prefs.lipsync_enabled;
+            self.vtuber_studio.lipsync_config.gain = prefs.lipsync_gain;
+            self.vtuber_studio.lipsync_config.noise_gate = prefs.lipsync_noise_gate;
+
+            self.vtuber_studio.custom_bg_color = prefs.custom_bg_color;
+            let bg = match prefs.bg_preset.as_str() {
+                "ChromaVerde" => BgPreset::ChromaVerde,
+                "ChromaAzul" => BgPreset::ChromaAzul,
+                "ChromaMagenta" => BgPreset::ChromaMagenta,
+                "Personalizado" => BgPreset::Personalizado,
+                "GradienteNoche" => BgPreset::GradienteNoche,
+                _ => BgPreset::EstudioOscuro,
+            };
+            self.vtuber_studio.bg_preset = bg;
+            startup_actions.push(StudioAction::SetBgPreset(bg, prefs.custom_bg_color));
+
+            if let Some(av_path) = prefs.avatar_path {
+                if std::path::Path::new(&av_path).exists() {
+                    if let Some(fname) = std::path::Path::new(&av_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                    {
+                        self.vtuber_studio.current_avatar_name = fname.to_string();
+                    }
+                    self.vtuber_studio.current_avatar_path = Some(av_path);
+                }
+            }
+
+            self.camera.eye = Vec3::from(prefs.camera_eye);
+            self.camera.target = Vec3::from(prefs.camera_target);
+            self.vtuber_studio.camera_distance = prefs.camera_distance;
+            self.vtuber_studio.camera_height = prefs.camera_height;
+            self.vtuber_studio.hotkeys = prefs.hotkeys;
+            self.gpu.update_camera(&self.camera);
+
+            if prefs.webcam_enabled {
+                startup_actions.push(StudioAction::ToggleWebcam(true));
+            }
+        } else {
+            self.vtuber_studio
+                .apply_perf_preset(crate::vrm::studio_ui::PerfPreset::Equilibrado);
+            self.camera.eye = Vec3::new(0.0, 1.38, 1.45);
+            self.camera.target = Vec3::new(0.0, 1.25, 0.0);
+            self.gpu.update_camera(&self.camera);
+        }
+
+        // Auto-start microphone lipsync if enabled & available
+        if self.vtuber_studio.lipsync_config.enabled && self.lipsync.is_none() {
+            let dev_name = self
+                .lipsync_devices
+                .get(self.lipsync_selected_device)
+                .cloned();
+            match crate::vrm::lipsync::MicrophoneLipsync::start_by_name(dev_name.as_deref()) {
+                Ok(mut ls) => {
+                    ls.config = self.vtuber_studio.lipsync_config.clone();
+                    self.lipsync = Some(ls);
+                    self.lipsync_error = None;
+                }
+                Err(e) => {
+                    self.lipsync_error = Some(e);
+                    self.vtuber_studio.lipsync_config.enabled = false;
+                }
+            }
+        }
+        if !startup_actions.is_empty() {
+            self.execute_vtuber_studio_actions(startup_actions);
+            self.vtuber_studio.prefs_dirty = false;
+        }
+    }
+
+    pub fn execute_vtuber_studio_actions(
+        &mut self,
+        actions: Vec<crate::vrm::studio_ui::StudioAction>,
+    ) {
+        use crate::vrm::studio_ui::{BgPreset, CameraPreset, StudioAction};
+        for act in actions {
+            match act {
+                StudioAction::LoadVrmPath(path) => {
+                    // Remove existing VRM avatars and their child bone entities
+                    let mut to_despawn = Vec::new();
+                    for er in self.world.iter() {
+                        if er.get::<&crate::vrm::loader::VrmMeshPart>().is_some() {
+                            to_despawn.push(er.entity());
+                        }
+                        if let Some(av) = er.get::<&crate::vrm::loader::VrmAvatar>() {
+                            to_despawn.push(er.entity());
+                            for &b_ent in av.humanoid_bones.values() {
+                                to_despawn.push(b_ent);
+                            }
+                        }
+                    }
+                    to_despawn.sort_by_key(|e| e.id());
+                    to_despawn.dedup();
+                    for e in to_despawn {
+                        let _ = self.world.despawn(e);
+                    }
+                    let path_str = path.to_string_lossy().to_string();
+                    self.vtuber_studio.current_avatar_path = Some(path_str.clone());
+                    match crate::vrm::loader::load_vrm_into_world(
+                        &path_str,
+                        &mut self.world,
+                        &self.gpu,
+                        &mut self.vrm_sys,
+                        "vtuber_avatar",
+                    ) {
+                        Ok(_) => {
+                            self.logs.push(format!("Loaded VRM: {}", path_str));
+                        }
+                        Err(e) => {
+                            self.logs.push(format!("[VRM Error] {}", e));
+                        }
+                    }
+                }
+                StudioAction::ResetSprings => {
+                    let mut ids = Vec::new();
+                    for er in self.world.iter() {
+                        if er.get::<&crate::vrm::loader::VrmAvatar>().is_some() {
+                            if let Some(meta) = er.get::<&EntityMeta>() {
+                                ids.push(meta.id.clone());
+                            }
+                        }
+                    }
+                    if let Ok(mut q) = self.lua_ctx.vrm_state.pending_spring_resets.lock() {
+                        q.extend(ids);
+                    }
+                }
+                StudioAction::SetExpression(name, weight) => {
+                    let mut av_ents = Vec::new();
+                    for er in self.world.iter() {
+                        if er.get::<&crate::vrm::loader::VrmAvatar>().is_some() {
+                            av_ents.push(er.entity());
+                        }
+                    }
+                    for e in av_ents {
+                        if let Ok(mut av) =
+                            self.world.get::<&mut crate::vrm::loader::VrmAvatar>(e)
+                        {
+                            av.expression_weights.insert(name.clone(), weight);
+                        }
+                    }
+                }
+                StudioAction::SetWind(x, y, z) => {
+                    let mut av_ents = Vec::new();
+                    for er in self.world.iter() {
+                        if er.get::<&crate::vrm::loader::VrmAvatar>().is_some() {
+                            av_ents.push(er.entity());
+                        }
+                    }
+                    for e in av_ents {
+                        if let Ok(mut rig) =
+                            self.world.get::<&mut crate::vrm::spring_bone::VrmSpringRig>(e)
+                        {
+                            rig.wind_force = glam::Vec3::new(x, y, z);
+                        }
+                    }
+                }
+                StudioAction::SetCameraPreset(preset) => {
+                    match preset {
+                        CameraPreset::Retrato => {
+                            self.camera.eye = Vec3::new(0.0, 1.46, 0.70);
+                            self.camera.target = Vec3::new(0.0, 1.42, 0.0);
+                            self.vtuber_studio.camera_distance = 0.70;
+                            self.vtuber_studio.camera_height = 1.42;
+                        }
+                        CameraPreset::Busto => {
+                            self.camera.eye = Vec3::new(0.0, 1.38, 1.45);
+                            self.camera.target = Vec3::new(0.0, 1.25, 0.0);
+                            self.vtuber_studio.camera_distance = 1.45;
+                            self.vtuber_studio.camera_height = 1.25;
+                        }
+                        CameraPreset::CuerpoCompleto => {
+                            self.camera.eye = Vec3::new(0.0, 1.15, 2.75);
+                            self.camera.target = Vec3::new(0.0, 0.90, 0.0);
+                            self.vtuber_studio.camera_distance = 2.75;
+                            self.vtuber_studio.camera_height = 0.90;
+                        }
+                    }
+                    self.gpu.update_camera(&self.camera);
+                }
+                StudioAction::SetCameraDistance(dist) => {
+                    let dir = (self.camera.eye - self.camera.target).normalize_or_zero();
+                    let dir = if dir.length_squared() < 1e-4 { Vec3::Z } else { dir };
+                    self.camera.eye = self.camera.target + dir * dist.clamp(0.22, 5.0);
+                    self.gpu.update_camera(&self.camera);
+                }
+                StudioAction::SetCameraHeight(h) => {
+                    let dy = h - self.camera.target.y;
+                    self.camera.target.y = h;
+                    self.camera.eye.y += dy;
+                    self.gpu.update_camera(&self.camera);
+                }
+                StudioAction::SetBgPreset(preset, custom) => match preset {
+                    BgPreset::EstudioOscuro => {
+                        self.environment_settings.sky_mode = "solid".to_string();
+                        self.environment_settings.zenith_color = [0.09, 0.10, 0.14];
+                        self.environment_settings.horizon_color = [0.09, 0.10, 0.14];
+                        self.environment_settings.fog_density = 0.0;
+                        self.post_process_settings.vignette_intensity = 0.05;
+                    }
+                    BgPreset::ChromaVerde => {
+                        self.environment_settings.sky_mode = "solid".to_string();
+                        self.environment_settings.zenith_color = [0.0, 1.0, 0.0];
+                        self.environment_settings.horizon_color = [0.0, 1.0, 0.0];
+                        self.environment_settings.fog_density = 0.0;
+                        self.post_process_settings.vignette_intensity = 0.0;
+                        self.post_process_settings.bloom_enabled = false;
+                        self.post_process_settings.chromatic_aberration = 0.0;
+                    }
+                    BgPreset::ChromaAzul => {
+                        self.environment_settings.sky_mode = "solid".to_string();
+                        self.environment_settings.zenith_color = [0.0, 0.28, 1.0];
+                        self.environment_settings.horizon_color = [0.0, 0.28, 1.0];
+                        self.environment_settings.fog_density = 0.0;
+                        self.post_process_settings.vignette_intensity = 0.0;
+                        self.post_process_settings.bloom_enabled = false;
+                        self.post_process_settings.chromatic_aberration = 0.0;
+                    }
+                    BgPreset::ChromaMagenta => {
+                        self.environment_settings.sky_mode = "solid".to_string();
+                        self.environment_settings.zenith_color = [1.0, 0.0, 1.0];
+                        self.environment_settings.horizon_color = [1.0, 0.0, 1.0];
+                        self.environment_settings.fog_density = 0.0;
+                        self.post_process_settings.vignette_intensity = 0.0;
+                        self.post_process_settings.bloom_enabled = false;
+                        self.post_process_settings.chromatic_aberration = 0.0;
+                    }
+                    BgPreset::Personalizado => {
+                        self.environment_settings.sky_mode = "solid".to_string();
+                        self.environment_settings.zenith_color = custom;
+                        self.environment_settings.horizon_color = custom;
+                        self.environment_settings.fog_density = 0.0;
+                        self.post_process_settings.vignette_intensity = 0.0;
+                        self.post_process_settings.bloom_enabled = false;
+                        self.post_process_settings.chromatic_aberration = 0.0;
+                    }
+                    BgPreset::GradienteNoche => {
+                        self.environment_settings.sky_mode = "gradient".to_string();
+                        self.environment_settings.zenith_color = [0.10, 0.13, 0.22];
+                        self.environment_settings.horizon_color = [0.18, 0.22, 0.34];
+                        self.post_process_settings.vignette_intensity = 0.05;
+                    }
+                },
+                StudioAction::ToggleWebcam(enable) => {
+                    self.vtuber_studio.webcam_config.enabled = enable;
+                    if enable {
+                        if self.webcam_tracker.is_none() {
+                            if let Some(dir) =
+                                crate::vrm::webcam_tracker::resolve_tracking_models_dir()
+                            {
+                                match crate::vrm::webcam_tracker::WebcamTracker::start(
+                                    self.vtuber_studio.webcam_config.clone(),
+                                    &dir,
+                                ) {
+                                    Ok(tr) => {
+                                        self.webcam_tracker = Some(tr);
+                                        self.vtuber_studio.webcam_error = None;
+                                    }
+                                    Err(e) => {
+                                        self.vtuber_studio.webcam_error = Some(e);
+                                        self.vtuber_studio.webcam_config.enabled = false;
+                                    }
+                                }
+                            } else {
+                                self.vtuber_studio.webcam_error = Some(
+                                    "Faltan modelos ONNX en assets/models/tracking/".to_string(),
+                                );
+                                self.vtuber_studio.webcam_config.enabled = false;
+                            }
+                        } else if let Some(tr) = &mut self.webcam_tracker {
+                            tr.update_config(self.vtuber_studio.webcam_config.clone());
+                        }
+                    } else {
+                        self.webcam_tracker = None;
+                    }
+                }
+                StudioAction::RecenterWebcam => {
+                    if let Some(tr) = &self.webcam_tracker {
+                        tr.recenter();
+                    }
+                }
+                StudioAction::UpdateWebcamConfig => {
+                    if let Some(tr) = &mut self.webcam_tracker {
+                        tr.update_config(self.vtuber_studio.webcam_config.clone());
+                    }
+                }
+                StudioAction::ToggleLipsync(enable) => {
+                    self.vtuber_studio.lipsync_config.enabled = enable;
+                    if enable && self.lipsync.is_none() {
+                        let dev_name = self
+                            .lipsync_devices
+                            .get(self.lipsync_selected_device)
+                            .cloned();
+                        if let Ok(mut ls) = crate::vrm::lipsync::MicrophoneLipsync::start_by_name(
+                            dev_name.as_deref(),
+                        ) {
+                            ls.config = self.vtuber_studio.lipsync_config.clone();
+                            self.lipsync = Some(ls);
+                        }
+                    } else if let Some(ls) = &mut self.lipsync {
+                        ls.config.enabled = enable;
+                    }
+                }
+                StudioAction::UpdateLipsyncConfig => {
+                    if let Some(ls) = &mut self.lipsync {
+                        ls.config.gain = self.vtuber_studio.lipsync_config.gain;
+                        ls.config.noise_gate = self.vtuber_studio.lipsync_config.noise_gate;
+                    }
+                }
+                StudioAction::SelectMic(idx) => {
+                    self.lipsync_selected_device = idx;
+                    self.vtuber_studio.selected_mic_index = idx;
+                    if self.vtuber_studio.lipsync_config.enabled {
+                        self.lipsync = None;
+                        let dev_name = self.lipsync_devices.get(idx).cloned();
+                        match crate::vrm::lipsync::MicrophoneLipsync::start_by_name(
+                            dev_name.as_deref(),
+                        ) {
+                            Ok(mut ls) => {
+                                ls.config = self.vtuber_studio.lipsync_config.clone();
+                                self.lipsync = Some(ls);
+                                self.lipsync_error = None;
+                            }
+                            Err(e) => {
+                                self.lipsync_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                StudioAction::RefreshMics => {
+                    self.lipsync_devices =
+                        crate::vrm::lipsync::MicrophoneLipsync::list_input_devices();
+                    self.vtuber_studio.mic_devices = self.lipsync_devices.clone();
+                    if self.vtuber_studio.selected_mic_index >= self.vtuber_studio.mic_devices.len()
+                    {
+                        self.vtuber_studio.selected_mic_index = 0;
+                        self.lipsync_selected_device = 0;
+                    }
+                }
+                StudioAction::ToggleVmc(enable, port) => {
+                    self.vmc_config.enabled = enable;
+                    self.vmc_config.port = port;
+                    self.vmc_port_input = port.to_string();
+                    if enable {
+                        self.vmc_receiver = None;
+                        if let Ok(rx) =
+                            crate::vrm::vmc_receiver::VmcReceiver::start(self.vmc_config.clone())
+                        {
+                            self.vmc_receiver = Some(rx);
+                        }
+                    } else if let Some(rx) = &mut self.vmc_receiver {
+                        rx.config.enabled = false;
+                    }
+                }
+                StudioAction::ApplyPerfPreset(_) => {
+                    self.vrm_sys.outlines_enabled = self.vtuber_studio.outlines_enabled;
+                    if let Some(tr) = &mut self.webcam_tracker {
+                        tr.update_config(self.vtuber_studio.webcam_config.clone());
+                    }
+                }
+            }
+        }
+        self.vtuber_studio.prefs_dirty = true;
+    }
+
+    pub fn process_vrm_commands(&mut self) {
+        let loads = if let Ok(mut q) = self.lua_ctx.vrm_state.pending_loads.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        };
+        for (raw_path, assigned_id) in loads {
+            let path = if self.vtuber_studio.enabled && raw_path == "assets/models/test_avatar.vrm" {
+                if let Some(saved) = &self.vtuber_studio.current_avatar_path {
+                    if std::path::Path::new(saved).exists() {
+                        saved.clone()
+                    } else {
+                        raw_path
+                    }
+                } else {
+                    raw_path
+                }
+            } else {
+                raw_path
+            };
+            match crate::vrm::loader::load_vrm_into_world(
+                &path,
+                &mut self.world,
+                &self.gpu,
+                &mut self.vrm_sys,
+                &assigned_id,
+            ) {
+                Ok(root_ent) => {
+                    let mut bone_map = HashMap::new();
+                    if let Ok(av) = self.world.get::<&crate::vrm::loader::VrmAvatar>(root_ent) {
+                        for (bone, &bent) in &av.humanoid_bones {
+                            if let Ok(meta) = self.world.get::<&EntityMeta>(bent) {
+                                bone_map.insert(bone.as_str().to_string(), meta.id.clone());
+                            }
+                        }
+                    }
+                    if let Ok(mut snap) = self.lua_ctx.vrm_state.bones_snapshot.write() {
+                        snap.insert(assigned_id.clone(), bone_map);
+                    }
+                    self.logs.push(format!("Loaded VRM avatar '{}' as '{}'", path, assigned_id));
+                }
+                Err(e) => {
+                    self.logs.push(format!("[VRM Error] {}", e));
+                }
+            }
+        }
+
+        let expr_cmds = if let Ok(mut q) = self.lua_ctx.vrm_state.pending_expressions.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        };
+        if !expr_cmds.is_empty() {
+            let mut id_to_ent: HashMap<String, hecs::Entity> = HashMap::new();
+            for er in self.world.iter() {
+                if er.get::<&crate::vrm::loader::VrmAvatar>().is_some() {
+                    if let Some(meta) = er.get::<&EntityMeta>() {
+                        id_to_ent.insert(meta.id.clone(), er.entity());
+                    }
+                }
+            }
+            for (entity_id, expr_name, weight) in expr_cmds {
+                if let Some(&ent) = id_to_ent.get(&entity_id) {
+                    if let Ok(mut av) = self.world.get::<&mut crate::vrm::loader::VrmAvatar>(ent) {
+                        av.expression_weights.insert(expr_name, weight);
+                        av.weights_dirty = true;
+                    }
+                }
+            }
+        }
+
+        let bone_cmds = if let Ok(mut q) = self.lua_ctx.vrm_state.pending_bone_rotations.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        };
+        if !bone_cmds.is_empty() {
+            let mut id_to_ent: HashMap<String, hecs::Entity> = HashMap::new();
+            for er in self.world.iter() {
+                if er.get::<&crate::vrm::loader::VrmAvatar>().is_some() {
+                    if let Some(meta) = er.get::<&EntityMeta>() {
+                        id_to_ent.insert(meta.id.clone(), er.entity());
+                    }
+                }
+            }
+            for (entity_id, bone_name, pitch_deg, yaw_deg, roll_deg) in bone_cmds {
+                if let Some(&ent) = id_to_ent.get(&entity_id) {
+                    let target_bone = crate::vrm::loader::HumanoidBone::from_vrm_name(&bone_name);
+                    let bone_ent = target_bone.and_then(|b| {
+                        self.world
+                            .get::<&crate::vrm::loader::VrmAvatar>(ent)
+                            .ok()
+                            .and_then(|av| av.humanoid_bones.get(&b).copied())
+                    });
+                    if let Some(bent) = bone_ent {
+                        if let Ok(mut t) = self.world.get::<&mut Transform>(bent) {
+                            t.rotation = Vec3::new(
+                                pitch_deg.to_radians(),
+                                yaw_deg.to_radians(),
+                                roll_deg.to_radians(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apply pending SpringBone wind forces & resets
+        let wind_cmds = if let Ok(mut q) = self.lua_ctx.vrm_state.pending_winds.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        };
+        let reset_cmds = if let Ok(mut q) = self.lua_ctx.vrm_state.pending_spring_resets.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        };
+        if !wind_cmds.is_empty() || !reset_cmds.is_empty() {
+            let mut id_to_ent: HashMap<String, hecs::Entity> = HashMap::new();
+            for er in self.world.iter() {
+                if er.get::<&crate::vrm::spring_bone::VrmSpringRig>().is_some() {
+                    if let Some(meta) = er.get::<&EntityMeta>() {
+                        id_to_ent.insert(meta.id.clone(), er.entity());
+                    }
+                }
+            }
+            for (entity_id, x, y, z) in wind_cmds {
+                if let Some(&ent) = id_to_ent.get(&entity_id) {
+                    if let Ok(mut rig) = self
+                        .world
+                        .get::<&mut crate::vrm::spring_bone::VrmSpringRig>(ent)
+                    {
+                        rig.wind_force = Vec3::new(x, y, z);
+                    }
+                }
+            }
+            for entity_id in reset_cmds {
+                if let Some(&ent) = id_to_ent.get(&entity_id) {
+                    if let Ok(mut rig) = self
+                        .world
+                        .get::<&mut crate::vrm::spring_bone::VrmSpringRig>(ent)
+                    {
+                        crate::vrm::spring_bone::reset_spring_bones(&mut rig, &self.world);
+                    }
+                }
+            }
+        }
+
+        // Apply pending Lipsync Lua commands
+        if let Ok(mut q) = self.lua_ctx.vrm_state.pending_lipsync_enabled.lock() {
+            if let Some(enabled) = q.take() {
+                if enabled && self.lipsync.is_none() {
+                    let target = self.lipsync_devices.get(self.lipsync_selected_device).map(|s| s.as_str());
+                    match crate::vrm::lipsync::MicrophoneLipsync::start_by_name(target) {
+                        Ok(mut ls) => {
+                            ls.config.enabled = true;
+                            self.lipsync = Some(ls);
+                            self.lipsync_error = None;
+                        }
+                        Err(e) => {
+                            self.lipsync_error = Some(e);
+                        }
+                    }
+                } else if let Some(ls) = &mut self.lipsync {
+                    ls.config.enabled = enabled;
+                }
+            }
+        }
+        if let Ok(mut q) = self.lua_ctx.vrm_state.pending_lipsync_config.lock() {
+            if let Some((gain, noise_gate)) = q.take() {
+                if let Some(ls) = &mut self.lipsync {
+                    ls.config.gain = gain;
+                    ls.config.noise_gate = noise_gate;
+                }
+            }
+        }
+
+        // Apply pending VMC Lua commands
+        if let Ok(mut q) = self.lua_ctx.vrm_state.pending_vmc_enabled.lock() {
+            if let Some((enabled, port_opt)) = q.take() {
+                if let Some(p) = port_opt {
+                    self.vmc_config.port = p;
+                    self.vmc_port_input = p.to_string();
+                }
+                self.vmc_config.enabled = enabled;
+                if enabled {
+                    let need_restart = self
+                        .vmc_receiver
+                        .as_ref()
+                        .map(|r| r.config.port != self.vmc_config.port)
+                        .unwrap_or(true);
+                    if need_restart {
+                        self.vmc_receiver = None;
+                        match crate::vrm::vmc_receiver::VmcReceiver::start(self.vmc_config.clone()) {
+                            Ok(rx) => {
+                                self.vmc_receiver = Some(rx);
+                                self.vmc_error = None;
+                            }
+                            Err(e) => {
+                                self.vmc_error = Some(e);
+                            }
+                        }
+                    } else if let Some(rx) = &mut self.vmc_receiver {
+                        rx.config.enabled = true;
+                    }
+                } else if let Some(rx) = &mut self.vmc_receiver {
+                    rx.config.enabled = false;
+                }
+            }
+        }
+
+        // Apply pending VRM animation commands (load/play/stop)
+        let anim_loads = self
+            .lua_ctx
+            .vrm_state
+            .pending_anim_loads
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        let anim_plays = self
+            .lua_ctx
+            .vrm_state
+            .pending_anim_plays
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        let anim_stops = self
+            .lua_ctx
+            .vrm_state
+            .pending_anim_stops
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if !anim_loads.is_empty() || !anim_plays.is_empty() || !anim_stops.is_empty() {
+            let mut id_to_ent: HashMap<String, hecs::Entity> = HashMap::new();
+            for er in self.world.iter() {
+                if er.get::<&crate::vrm::loader::VrmAvatar>().is_some() {
+                    if let Some(meta) = er.get::<&EntityMeta>() {
+                        id_to_ent.insert(meta.id.clone(), er.entity());
+                    }
+                }
+            }
+            for (entity_id, glb_path) in anim_loads {
+                if let Some(&ent) = id_to_ent.get(&entity_id) {
+                    match crate::vrm::anim_player::load_gltf_vrm_animations(&glb_path) {
+                        Ok(clips) => {
+                            if self
+                                .world
+                                .get::<&crate::vrm::anim_player::VrmAnimationPlayer>(ent)
+                                .is_err()
+                            {
+                                let _ = self.world.insert_one(
+                                    ent,
+                                    crate::vrm::anim_player::VrmAnimationPlayer::default(),
+                                );
+                            }
+                            if let Ok(mut player) = self
+                                .world
+                                .get::<&mut crate::vrm::anim_player::VrmAnimationPlayer>(ent)
+                            {
+                                for clip in clips {
+                                    player.add_clip(clip);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.logs.push(format!("[VRM Anim Error] {}", e));
+                        }
+                    }
+                }
+            }
+            for (entity_id, clip_name, looping, blend_secs) in anim_plays {
+                if let Some(&ent) = id_to_ent.get(&entity_id) {
+                    if let Ok(mut player) = self
+                        .world
+                        .get::<&mut crate::vrm::anim_player::VrmAnimationPlayer>(ent)
+                    {
+                        player.play(&clip_name, looping, blend_secs);
+                    }
+                }
+            }
+            for entity_id in anim_stops {
+                if let Some(&ent) = id_to_ent.get(&entity_id) {
+                    if let Ok(mut player) = self
+                        .world
+                        .get::<&mut crate::vrm::anim_player::VrmAnimationPlayer>(ent)
+                    {
+                        player.stop();
+                    }
+                }
+            }
+        }
+
+        // Propagate dirty expression weights -> VrmMeshPart -> GPU queue.write_buffer
+        let mut dirty_avatars: Vec<hecs::Entity> = Vec::new();
+        for er in self.world.iter() {
+            if let Some(av) = er.get::<&crate::vrm::loader::VrmAvatar>() {
+                if av.weights_dirty {
+                    dirty_avatars.push(er.entity());
+                }
+            }
+        }
+        for av_ent in dirty_avatars {
+            let mut updates: Vec<(hecs::Entity, usize, f32)> = Vec::new();
+            let mut reset_meshes: Vec<hecs::Entity> = Vec::new();
+            if let Ok(mut av) = self.world.get::<&mut crate::vrm::loader::VrmAvatar>(av_ent) {
+                av.weights_dirty = false;
+                for (expr_name, &w) in &av.expression_weights {
+                    if let Some(binds) = av.expressions.get(expr_name) {
+                        for b in binds {
+                            reset_meshes.push(b.mesh_entity);
+                            if w.abs() > 0.0001 {
+                                updates.push((b.mesh_entity, b.morph_index, w * b.weight_multiplier));
+                            }
+                        }
+                    }
+                }
+            }
+            for me in reset_meshes {
+                if let Ok(mut part) = self.world.get::<&mut crate::vrm::loader::VrmMeshPart>(me) {
+                    part.morph_weights.fill(0.0);
+                    part.weights_dirty = true;
+                }
+            }
+            for (me, midx, val) in updates {
+                if let Ok(mut part) = self.world.get::<&mut crate::vrm::loader::VrmMeshPart>(me) {
+                    if midx < part.morph_weights.len() {
+                        part.morph_weights[midx] = (part.morph_weights[midx] + val).clamp(0.0, 1.0);
+                        part.weights_dirty = true;
+                    }
+                }
+            }
+        }
+
+        for part in self.world.query_mut::<&mut crate::vrm::loader::VrmMeshPart>() {
+            if part.weights_dirty {
+                if let Some(gpu_mesh) = self.vrm_sys.meshes.get(&part.vrm_mesh_key) {
+                    gpu_mesh.morph_gpu.update_weights(&self.gpu.queue, &part.morph_weights);
+                }
+                part.weights_dirty = false;
+            }
+        }
+    }
+
+    pub fn push_forge_undo(&mut self) {
+        if self.forge_undo_stack.len() >= 40 {
+            self.forge_undo_stack.remove(0);
+        }
+        self.forge_undo_stack.push(self.forge_recipe.clone());
+        self.forge_redo_stack.clear();
+    }
+
+    pub fn forge_undo(&mut self) {
+        if let Some(prev) = self.forge_undo_stack.pop() {
+            self.forge_redo_stack.push(self.forge_recipe.clone());
+            self.forge_recipe = prev;
+            self.forge_dirty = true;
+            if self.forge_selected_part.is_some_and(|i| i >= self.forge_recipe.parts.len()) {
+                self.forge_selected_part = None;
+            }
+            if self.forge_selected_sdf.is_some_and(|i| i >= self.forge_recipe.sdf_nodes.len()) {
+                self.forge_selected_sdf = None;
+            }
+        }
+    }
+
+    pub fn forge_redo(&mut self) {
+        if let Some(next) = self.forge_redo_stack.pop() {
+            self.forge_undo_stack.push(self.forge_recipe.clone());
+            self.forge_recipe = next;
+            self.forge_dirty = true;
+            if self.forge_selected_part.is_some_and(|i| i >= self.forge_recipe.parts.len()) {
+                self.forge_selected_part = None;
+            }
+            if self.forge_selected_sdf.is_some_and(|i| i >= self.forge_recipe.sdf_nodes.len()) {
+                self.forge_selected_sdf = None;
+            }
+        }
+    }
+
+    fn draw_axis_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, axis: &mut String) -> bool {
+        let mut changed = false;
+        egui::ComboBox::from_id_salt(id)
+            .width(42.0)
+            .selected_text(axis.as_str())
+            .show_ui(ui, |ui| {
+                for a in ["x", "y", "z"] {
+                    if ui.selectable_label(axis == a, a).clicked() {
+                        *axis = a.to_string();
+                        changed = true;
+                    }
+                }
+            });
+        changed
+    }
+
+    fn draw_modifier_stack_ui(
+        ui: &mut egui::Ui,
+        id_salt: &str,
+        modifiers: &mut Vec<crate::modeler::ModifierDef>,
+        is_global: bool,
+    ) -> bool {
+        let mut dirty = false;
+        ui.horizontal_wrapped(|ui| {
+            if !is_global {
+                if ui.small_button("+ Taper").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::Taper { factor: 0.5, axis: "y".into() });
+                    dirty = true;
+                }
+                if ui.small_button("+ Twist").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::Twist { angle_deg: 90.0, axis: "y".into() });
+                    dirty = true;
+                }
+                if ui.small_button("+ Bend").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::Bend { angle_deg: 45.0, axis: "x".into() });
+                    dirty = true;
+                }
+                if ui.small_button("+ Noise").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::NoiseDisplace { frequency: 2.0, amplitude: 0.1, seed: 42 });
+                    dirty = true;
+                }
+                if ui.small_button("+ ArrayLin").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::ArrayLinear { count: 3, offset: [0.8, 0.0, 0.0] });
+                    dirty = true;
+                }
+                if ui.small_button("+ ArrayRad").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::ArrayRadial { count: 6, axis: "y".into(), radius_offset: 0.8 });
+                    dirty = true;
+                }
+                if ui.small_button("+ Taubin").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::TaubinSmooth { iterations: 3, lambda: 0.5, mu: -0.53 });
+                    dirty = true;
+                }
+                if ui.small_button("+ Flat").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::FlatShading);
+                    dirty = true;
+                }
+            }
+            if ui.small_button("+ Subdiv").clicked() {
+                modifiers.push(crate::modeler::ModifierDef::Subdivide { iterations: 1, smooth: true });
+                dirty = true;
+            }
+            if ui.small_button("+ Bevel").clicked() {
+                modifiers.push(crate::modeler::ModifierDef::Bevel { width: 0.05 });
+                dirty = true;
+            }
+            if ui.small_button("+ AutoSmooth").clicked() {
+                modifiers.push(crate::modeler::ModifierDef::AutoSmooth { angle_deg: 35.0 });
+                dirty = true;
+            }
+            if ui.small_button("+ BakeAO").clicked() {
+                modifiers.push(crate::modeler::ModifierDef::BakeAo { ao_strength: 0.7, bottom_darken: 0.35 });
+                dirty = true;
+            }
+            if is_global {
+                if ui.small_button("+ MirrorX").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::MirrorX);
+                    dirty = true;
+                }
+                if ui.small_button("+ AutoUV").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::AutoUv { uv_scale: 1.0 });
+                    dirty = true;
+                }
+                if ui.small_button("+ Weld").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::Weld { epsilon: 0.001 });
+                    dirty = true;
+                }
+                if ui.small_button("+ Decimate").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::Decimate { target_tris: 500 });
+                    dirty = true;
+                }
+                if ui.small_button("+ Normalize 1.8m").clicked() {
+                    modifiers.push(crate::modeler::ModifierDef::Normalize { target_height: 1.8 });
+                    dirty = true;
+                }
+            }
+        });
+
+        let mut mod_action: Option<(usize, &str)> = None;
+        let len = modifiers.len();
+        for (mi, m) in modifiers.iter_mut().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                match m {
+                    crate::modeler::ModifierDef::Taper { factor, axis } => {
+                        ui.label("Taper");
+                        dirty |= Self::draw_axis_combo(ui, (id_salt, "taper", mi), axis);
+                        dirty |= ui.add(egui::DragValue::new(factor).speed(0.05).prefix("f:")).changed();
+                    }
+                    crate::modeler::ModifierDef::Twist { angle_deg, axis } => {
+                        ui.label("Twist");
+                        dirty |= Self::draw_axis_combo(ui, (id_salt, "twist", mi), axis);
+                        dirty |= ui.add(egui::DragValue::new(angle_deg).speed(1.0).suffix("°")).changed();
+                    }
+                    crate::modeler::ModifierDef::Bend { angle_deg, axis } => {
+                        ui.label("Bend");
+                        dirty |= Self::draw_axis_combo(ui, (id_salt, "bend", mi), axis);
+                        dirty |= ui.add(egui::DragValue::new(angle_deg).speed(1.0).suffix("°")).changed();
+                    }
+                    crate::modeler::ModifierDef::NoiseDisplace { frequency, amplitude, seed } => {
+                        ui.label("Noise");
+                        dirty |= ui.add(egui::DragValue::new(amplitude).speed(0.01).prefix("amp:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(frequency).speed(0.1).prefix("f:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(seed).speed(1.0).prefix("s:")).changed();
+                    }
+                    crate::modeler::ModifierDef::Bevel { width } => {
+                        ui.label("Bevel");
+                        dirty |= ui.add(egui::DragValue::new(width).speed(0.005).range(0.001..=0.5).prefix("w:")).changed();
+                    }
+                    crate::modeler::ModifierDef::Subdivide { iterations, smooth } => {
+                        ui.label("Subdiv");
+                        dirty |= ui.add(egui::DragValue::new(iterations).range(1..=3).prefix("it:")).changed();
+                        dirty |= ui.checkbox(smooth, "Smooth").changed();
+                    }
+                    crate::modeler::ModifierDef::TaubinSmooth { iterations, lambda, mu } => {
+                        ui.label("Taubin");
+                        dirty |= ui.add(egui::DragValue::new(iterations).range(1..=10).prefix("it:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(lambda).speed(0.02).prefix("λ:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(mu).speed(0.02).prefix("μ:")).changed();
+                    }
+                    crate::modeler::ModifierDef::ArrayLinear { count, offset } => {
+                        ui.label("ArrayLin");
+                        dirty |= ui.add(egui::DragValue::new(count).range(1..=24).prefix("n:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(&mut offset[0]).speed(0.05).prefix("x:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(&mut offset[1]).speed(0.05).prefix("y:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(&mut offset[2]).speed(0.05).prefix("z:")).changed();
+                    }
+                    crate::modeler::ModifierDef::ArrayRadial { count, axis, radius_offset } => {
+                        ui.label("ArrayRad");
+                        dirty |= Self::draw_axis_combo(ui, (id_salt, "arad", mi), axis);
+                        dirty |= ui.add(egui::DragValue::new(count).range(1..=32).prefix("n:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(radius_offset).speed(0.05).prefix("r:")).changed();
+                    }
+                    crate::modeler::ModifierDef::BakeAo { ao_strength, bottom_darken } => {
+                        ui.label("BakeAO");
+                        dirty |= ui.add(egui::DragValue::new(ao_strength).speed(0.02).range(0.0..=1.0).prefix("ao:")).changed();
+                        dirty |= ui.add(egui::DragValue::new(bottom_darken).speed(0.02).range(0.0..=1.0).prefix("bot:")).changed();
+                    }
+                    crate::modeler::ModifierDef::AutoSmooth { angle_deg } => {
+                        ui.label("AutoSmooth");
+                        dirty |= ui.add(egui::DragValue::new(angle_deg).speed(1.0).range(0.0..=180.0).suffix("°")).changed();
+                    }
+                    crate::modeler::ModifierDef::AutoUv { uv_scale } => {
+                        ui.label("AutoUV");
+                        dirty |= ui.add(egui::DragValue::new(uv_scale).speed(0.05).range(0.05..=20.0).prefix("sc:")).changed();
+                    }
+                    crate::modeler::ModifierDef::Normalize { target_height } => {
+                        ui.label("Normalize");
+                        dirty |= ui.add(egui::DragValue::new(target_height).speed(0.05).range(0.1..=50.0).suffix("m")).changed();
+                    }
+                    crate::modeler::ModifierDef::Weld { epsilon } => {
+                        ui.label("Weld");
+                        dirty |= ui.add(egui::DragValue::new(epsilon).speed(0.0005).range(0.00001..=0.2).prefix("ε:")).changed();
+                    }
+                    crate::modeler::ModifierDef::Decimate { target_tris } => {
+                        ui.label("Decimate");
+                        dirty |= ui.add(egui::DragValue::new(target_tris).speed(10.0).range(12..=50000).prefix("tris:")).changed();
+                    }
+                    crate::modeler::ModifierDef::FlatShading => {
+                        ui.label("Flat Shading");
+                    }
+                    crate::modeler::ModifierDef::MirrorX => {
+                        ui.label("Mirror X");
+                    }
+                    other => {
+                        ui.label(format!("{:?}", other));
+                    }
+                }
+                if mi > 0 && ui.small_button("▲").clicked() {
+                    mod_action = Some((mi, "up"));
+                }
+                if mi + 1 < len && ui.small_button("▼").clicked() {
+                    mod_action = Some((mi, "down"));
+                }
+                if ui.small_button("✖").clicked() {
+                    mod_action = Some((mi, "del"));
+                }
+            });
+        }
+        if let Some((mi, act)) = mod_action {
+            match act {
+                "up" if mi > 0 => modifiers.swap(mi, mi - 1),
+                "down" if mi + 1 < modifiers.len() => modifiers.swap(mi, mi + 1),
+                "del" => { modifiers.remove(mi); }
+                _ => {}
+            }
+            dirty = true;
+        }
+        dirty
     }
 
     pub fn duplicate_selected(&mut self) {
@@ -2043,6 +3504,14 @@ impl EngineState {
     }
 
     pub fn handle_event(&mut self, event_loop: &ActiveEventLoop, event: &WindowEvent) {
+        if matches!(event, WindowEvent::CloseRequested) {
+            if let Ok(mut a) = self.audio.try_lock() {
+                a.stop_music();
+            }
+            self.net.disconnect();
+            event_loop.exit();
+            std::process::exit(0);
+        }
         let pass_to_egui = if self.pointer_locked {
             !matches!(
                 event,
@@ -2142,6 +3611,9 @@ impl EngineState {
                                 self.set_pointer_lock(false);
                                 if let Ok(mut minfo) = self.lua_ctx.mouse_info.write() {
                                     minfo.delta = [0.0, 0.0];
+                                }
+                                if let Ok(mut keys) = self.lua_ctx.pressed_keys.write() {
+                                    keys.clear();
                                 }
                             } else {
                                 self.is_paused = false;
@@ -2325,7 +3797,9 @@ impl EngineState {
                 }
                 if let Ok(mut minfo) = self.lua_ctx.mouse_info.write() {
                     minfo.screen_pos = [new_x, new_y];
-                    if !self.pointer_locked {
+                    if is_play_mode && self.is_paused {
+                        minfo.delta = [0.0, 0.0];
+                    } else if !self.pointer_locked {
                         if is_play_mode {
                             if in_viewport {
                                 if self.was_cursor_in_viewport {
@@ -3549,6 +5023,9 @@ impl EngineState {
                     self.workspace = EditorWorkspace::Modeler;
                     let mesh = recipe.build_mesh();
                     self.forge_recipe = recipe;
+                    self.forge_dirty = true;
+                    self.forge_selected_part = None;
+                    self.forge_selected_sdf = None;
                     let v_count = mesh.positions.len();
                     let t_count = mesh.indices.len() / 3;
                     self.add_toast(
@@ -3673,6 +5150,264 @@ impl EngineState {
                         }
                     }
                 }
+                McpCommand::ModelerMeshOp {
+                    operation,
+                    recipe,
+                    width,
+                    iterations,
+                    smooth,
+                    params,
+                    output_name,
+                    respond_to,
+                } => {
+                    let active_recipe = recipe.unwrap_or_else(|| self.forge_recipe.clone());
+                    let mut mesh = active_recipe.build_mesh();
+                    match operation.as_str() {
+                        "mirror_x" => mesh.mirror_x(),
+                        "bevel" => mesh.bevel_mesh(width),
+                        "subdivide" => mesh.subdivide_mesh(iterations, smooth),
+                        "taper" => {
+                            let axis = params.get("axis").and_then(|v| v.as_str()).unwrap_or("y");
+                            let factor = params.get("factor").and_then(|v| v.as_f64()).unwrap_or(0.3) as f32;
+                            mesh.taper_mesh(axis, factor);
+                        }
+                        "bend" => {
+                            let axis = params.get("axis").and_then(|v| v.as_str()).unwrap_or("y");
+                            let bend_axis = params.get("bend_axis").and_then(|v| v.as_str()).unwrap_or("x");
+                            let angle_deg = params.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(20.0) as f32;
+                            mesh.bend_mesh(axis, bend_axis, angle_deg);
+                        }
+                        "inset_extrude" => {
+                            let nd = params.get("normal_dir").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            ]).unwrap_or([0.0, 0.0, 1.0]);
+                            let thresh = params.get("normal_threshold").and_then(|v| v.as_f64()).unwrap_or(0.7) as f32;
+                            let inset = params.get("inset_amount").and_then(|v| v.as_f64()).unwrap_or(0.2) as f32;
+                            let depth = params.get("extrude_depth").and_then(|v| v.as_f64()).unwrap_or(-0.08) as f32;
+                            mesh.inset_extrude(nd, thresh, inset, depth);
+                        }
+                        "sweep_tube" => {
+                            let pts: Vec<[f32; 3]> = params.get("points").and_then(|v| v.as_array()).map(|arr| {
+                                arr.iter().filter_map(|p| p.as_array()).filter(|a| a.len() >= 3).map(|a| [
+                                    a[0].as_f64().unwrap_or(0.0) as f32,
+                                    a[1].as_f64().unwrap_or(0.0) as f32,
+                                    a[2].as_f64().unwrap_or(0.0) as f32,
+                                ]).collect()
+                            }).unwrap_or_default();
+                            let radii: Vec<f32> = params.get("radii").and_then(|v| v.as_array()).map(|arr| {
+                                arr.iter().map(|r| r.as_f64().unwrap_or(0.05) as f32).collect()
+                            }).unwrap_or_else(|| vec![0.05]);
+                            let segs = params.get("radial_segments").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+                            let col = params.get("color").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(0.8) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.8) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.8) as f32,
+                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            ]).unwrap_or([0.8, 0.8, 0.8, 1.0]);
+                            if pts.len() >= 2 {
+                                mesh = crate::modeler::sweep_tube(&pts, &radii, segs, col);
+                            }
+                        }
+                        "normalize" => {
+                            let h = params.get("target_height").and_then(|v| v.as_f64()).unwrap_or(1.8) as f32;
+                            mesh.normalize_mesh(h);
+                        }
+                        "auto_uv" => {
+                            let s = params.get("uv_scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            mesh.auto_uv_box(s);
+                        }
+                        "bake_ao" => {
+                            let s = params.get("ao_strength").and_then(|v| v.as_f64()).unwrap_or(0.7) as f32;
+                            let bd = params.get("bottom_darken").and_then(|v| v.as_f64()).unwrap_or(0.35) as f32;
+                            mesh.bake_vertex_ao(s, bd);
+                        }
+                        "auto_smooth" => {
+                            let ang = params.get("angle_deg").and_then(|v| v.as_f64()).unwrap_or(35.0) as f32;
+                            mesh.auto_smooth(ang);
+                        }
+                        "weld" => {
+                            let eps = params.get("epsilon").and_then(|v| v.as_f64()).unwrap_or(0.001) as f32;
+                            mesh.weld_vertices(eps);
+                        }
+                        "array_linear" => {
+                            let count = params.get("count").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                            let off = params.get("offset").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                            ]).unwrap_or([1.0, 0.0, 0.0]);
+                            mesh.array_linear(count, off);
+                        }
+                        "array_radial" => {
+                            let count = params.get("count").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+                            let axis = params.get("axis").and_then(|v| v.as_str()).unwrap_or("y");
+                            let rad = params.get("radius_offset").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                            mesh.array_radial(count, axis, rad);
+                        }
+                        "loft" => {
+                            let rings: Vec<Vec<[f32; 3]>> = params.get("rings").and_then(|v| v.as_array()).map(|arr| {
+                                arr.iter().filter_map(|r| r.as_array()).map(|ring| {
+                                    ring.iter().filter_map(|p| p.as_array()).filter(|a| a.len() >= 3).map(|a| [
+                                        a[0].as_f64().unwrap_or(0.0) as f32,
+                                        a[1].as_f64().unwrap_or(0.0) as f32,
+                                        a[2].as_f64().unwrap_or(0.0) as f32,
+                                    ]).collect()
+                                }).collect()
+                            }).unwrap_or_default();
+                            let closed = params.get("closed_caps").and_then(|v| v.as_bool()).unwrap_or(true);
+                            let col = params.get("color").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(0.8) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.8) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.8) as f32,
+                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            ]).unwrap_or([0.8, 0.8, 0.8, 1.0]);
+                            if rings.len() >= 2 {
+                                mesh = crate::modeler::loft_profiles(&rings, closed, col);
+                            }
+                        }
+                        "decimate" => {
+                            let target_tris = params.get("target_tris").and_then(|v| v.as_u64()).unwrap_or(500) as usize;
+                            mesh.decimate_mesh(target_tris);
+                        }
+                        "sdf_boolean" => {
+                            if let Some(nodes) = params.get("sdf_nodes").and_then(|v| serde_json::from_value::<Vec<crate::sdf::SdfNodeDef>>(v.clone()).ok()) {
+                                let res = (params.get("resolution").and_then(|v| v.as_u64()).unwrap_or(40) as usize).clamp(8, 96);
+                                let bounds = params.get("bounds").and_then(|v| v.as_f64()).unwrap_or(2.5) as f32;
+                                mesh = crate::sdf::sdf_to_mesh(&nodes, res, bounds);
+                            }
+                        }
+                        "taubin_smooth" => {
+                            let iters = params.get("iterations").and_then(|v| v.as_u64()).unwrap_or(4) as u32;
+                            let lambda = params.get("lambda").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                            let mu = params.get("mu").and_then(|v| v.as_f64()).unwrap_or(-0.53) as f32;
+                            mesh.taubin_smooth(iters, lambda, mu);
+                        }
+                        "paint_gradient" => {
+                            let axis = params.get("axis").and_then(|v| v.as_str()).unwrap_or("y");
+                            let cmin = params.get("color_min").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(0.5) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.5) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.5) as f32,
+                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            ]).unwrap_or([0.5, 0.5, 0.5, 1.0]);
+                            let cmax = params.get("color_max").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            ]).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                            mesh.paint_gradient(axis, cmin, cmax);
+                        }
+                        "paint_sss_blush" => {
+                            let center = params.get("center").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                            ]).unwrap_or([0.0, 0.0, 0.0]);
+                            let rad = params.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.25) as f32;
+                            let blush = params.get("blush_color").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(0.95) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.45) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.40) as f32,
+                            ]).unwrap_or([0.95, 0.45, 0.40]);
+                            let strength = params.get("strength").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                            mesh.paint_sss_blush(center, rad, blush, strength);
+                        }
+                        "bake_ao_tinted" => {
+                            let s = params.get("ao_strength").and_then(|v| v.as_f64()).unwrap_or(0.7) as f32;
+                            let bd = params.get("bottom_darken").and_then(|v| v.as_f64()).unwrap_or(0.25) as f32;
+                            let tint = params.get("cavity_tint").and_then(|v| v.as_array()).map(|a| [
+                                a.first().and_then(|x| x.as_f64()).unwrap_or(0.85) as f32,
+                                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.35) as f32,
+                                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.25) as f32,
+                            ]).unwrap_or([0.85, 0.35, 0.25]);
+                            mesh.bake_vertex_ao_tinted(s, bd, tint);
+                        }
+                        "run_pipeline" => {
+                            // recipe.build_mesh() already runs parts, sdf_nodes, global_modifiers, and normalize_pivot
+                        }
+                        _ => {}
+                    }
+                    self.gpu.insert_forge_mesh("forge_preview", &mesh);
+                    let mat_def: Option<crate::glb_exporter::GlbMaterialDef> =
+                        params.get("material").and_then(|v| serde_json::from_value(v.clone()).ok());
+                    let glb_path = if let Some(out_name) = output_name {
+                        let rel = format!("assets/models/{}.glb", out_name);
+                        let export_res = if operation == "run_pipeline" && active_recipe.parts.iter().any(|p| p.material.is_some()) {
+                            let subs = active_recipe.build_submeshes();
+                            let refs: Vec<(&crate::modeler::ForgeMesh, Option<&crate::glb_exporter::GlbMaterialDef>)> =
+                                subs.iter().map(|(m, mat)| (m, mat.as_ref())).collect();
+                            crate::glb_exporter::export_glb_multi_material(&refs, &out_name, &rel)
+                        } else {
+                            crate::glb_exporter::export_glb_with_material(&mesh, &out_name, &rel, mat_def.as_ref())
+                        };
+                        match export_res {
+                            Ok(()) => {
+                                self.gpu.ensure_mesh(&rel);
+                                Some(rel)
+                            }
+                            Err(e) => {
+                                let _ = respond_to.send(Err(e.to_string()));
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let _ = respond_to.send(Ok(serde_json::json!({
+                        "success": true,
+                        "operation": operation,
+                        "vertices": mesh.positions.len(),
+                        "triangles": mesh.indices.len() / 3,
+                        "glb_path": glb_path,
+                    })));
+                }
+                McpCommand::GeneratePbrTexture {
+                    name,
+                    preset,
+                    base_color,
+                    seed,
+                    respond_to,
+                } => {
+                    match crate::pbr_gen::generate_pbr_texture_maps(&name, &preset, base_color, seed) {
+                        Ok(res) => {
+                            self.gpu.get_or_load_texture_with_format(&res.albedo_path, true);
+                            self.gpu.get_or_load_texture_with_format(&res.normal_path, false);
+                            self.gpu.get_or_load_texture_with_format(&res.roughness_path, false);
+                            self.logs.push(format!(
+                                "Generated PBR maps '{}' (preset: {}, {}x{})",
+                                name, preset, res.size, res.size
+                            ));
+                            let _ = respond_to.send(Ok(serde_json::to_value(&res).unwrap_or_default()));
+                        }
+                        Err(e) => {
+                            let _ = respond_to.send(Err(e));
+                        }
+                    }
+                }
+                McpCommand::GenerateMusicTrack {
+                    name,
+                    preset,
+                    bpm,
+                    bars,
+                    seed,
+                    respond_to,
+                } => {
+                    match crate::music_gen::generate_music_track_stems(&name, &preset, bpm, bars, seed) {
+                        Ok(res) => {
+                            self.logs.push(format!(
+                                "Generated 3 dynamic music stems '{}' (preset: {}, {:.0} BPM, {} bars)",
+                                name, preset, res.bpm, res.bars
+                            ));
+                            let _ = respond_to.send(Ok(serde_json::to_value(&res).unwrap_or_default()));
+                        }
+                        Err(e) => {
+                            let _ = respond_to.send(Err(e));
+                        }
+                    }
+                }
                 McpCommand::ForgeCreateMusic {
                     preset,
                     recipe,
@@ -3748,7 +5483,7 @@ impl EngineState {
                     respond_to,
                 } => {
                     let cl = intensity.clamp(0.0, 1.0);
-                    if let Ok(audio) = self.audio.lock() {
+                    if let Ok(mut audio) = self.audio.lock() {
                         audio.set_music_intensity(cl);
                     }
                     self.logs
@@ -4137,6 +5872,40 @@ impl EngineState {
                         "mesh_path": opaque_glb_path,
                     })));
                 }
+                McpCommand::ForgeCreateSmoothWorld {
+                    width_chunks,
+                    depth_chunks,
+                    seed,
+                    name,
+                    respond_to,
+                } => {
+                    self.push_history();
+                    let clean_name = if name.trim().is_empty() { "elysia" } else { name.trim() };
+                    let mut world = crate::smooth_voxel::SmoothVoxelWorld::generate(
+                        clean_name,
+                        width_chunks.clamp(1, 16),
+                        depth_chunks.clamp(1, 16),
+                        seed,
+                    );
+                    let keys: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
+                    let chunk_count = keys.len();
+                    for k in keys {
+                        world.dirty_chunks.insert(k);
+                    }
+                    if let Ok(mut lock) = self.lua_ctx.active_smooth_world.write() {
+                        *lock = Some(world);
+                    }
+                    self.sync_dirty_smooth_chunks();
+                    self.add_toast(
+                        format!("Smooth World '{}' ({} chunks) generated!", clean_name, chunk_count),
+                        egui::Color32::from_rgb(34, 197, 94),
+                    );
+                    let _ = respond_to.send(Ok(serde_json::json!({
+                        "success": true,
+                        "name": clean_name,
+                        "chunks": chunk_count
+                    })));
+                }
                 McpCommand::ForgeSpawnController {
                     controller_type,
                     entity_id,
@@ -4313,7 +6082,7 @@ impl EngineState {
                             fresnel_power: None,
                             blend_mode: Some("opaque".to_string()),
                             wireframe: None,
-                            uv_scroll: None,
+                            uv_scroll: Some([99.0, 0.0]),
                             uv_scale: None,
                         };
                         self.world.spawn((meta, transform, mesh))
@@ -4619,6 +6388,10 @@ impl EngineState {
         self.last_frame_time = now;
         self.total_time += dt;
 
+        if let Ok(mut audio) = self.audio.try_lock() {
+            audio.update_dynamic_music(dt);
+        }
+
         // Sync time scale from Lua
         let lua_ts = f32::from_bits(
             self.lua_ctx
@@ -4845,8 +6618,8 @@ impl EngineState {
         }
         self.frame_metrics.end(profiling::FrameStage::McpHotReload);
 
-        // Run simulation only if PlayMode::Play
-        if self.play_mode == PlayMode::Play {
+        // Run simulation only if PlayMode::Play and not paused
+        if self.play_mode == PlayMode::Play && !self.is_paused {
             // Sync active camera to Lua context
             if let Ok(mut cam) = self.lua_ctx.active_camera.write() {
                 *cam = self.camera.clone();
@@ -5269,6 +7042,9 @@ impl EngineState {
             self.frame_metrics
                 .end(profiling::FrameStage::CollisionCallbacks);
 
+            // 5b. Sync any dirty Smooth Voxel chunks (sculpting or initial generation)
+            self.sync_dirty_smooth_chunks();
+
             // 6. Handle pending spawns from Lua
             self.frame_metrics.begin(profiling::FrameStage::SceneDrains);
             let pending_spawns = if let Ok(mut spawns) = self.lua_ctx.pending_spawns.lock() {
@@ -5533,6 +7309,69 @@ impl EngineState {
                 }
             }
 
+            // Handle pending VRM avatar commands from Lua
+            self.process_vrm_commands();
+            if self.vtuber_studio.enabled {
+                let inst_fps = if dt > 0.0001 { 1.0 / dt } else { 60.0 };
+                self.vtuber_studio.frame_fps_ema =
+                    self.vtuber_studio.frame_fps_ema * 0.92 + inst_fps * 0.08;
+                self.vrm_sys.outlines_enabled = self.vtuber_studio.outlines_enabled;
+            }
+            if let Some(vmc) = &mut self.vmc_receiver {
+                crate::vrm::vmc_receiver::update_vmc_system(
+                    &mut self.world,
+                    vmc,
+                    self.lipsync.as_mut(),
+                    dt,
+                );
+                self.lua_ctx
+                    .vrm_state
+                    .vmc_connected
+                    .store(vmc.is_connected(), std::sync::atomic::Ordering::Relaxed);
+            } else {
+                if let Some(ls) = &mut self.lipsync {
+                    ls.config.override_active = true;
+                }
+                self.lua_ctx
+                    .vrm_state
+                    .vmc_connected
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(tracker) = &self.webcam_tracker {
+                crate::vrm::webcam_tracker::update_webcam_tracking_system(
+                    &mut self.world,
+                    tracker,
+                    dt,
+                );
+            }
+            if let Some(ls) = &mut self.lipsync {
+                crate::vrm::lipsync::update_lipsync_system(&mut self.world, ls, dt);
+                self.lua_ctx
+                    .vrm_state
+                    .mic_rms_bits
+                    .store(ls.analyzer.last_rms().to_bits(), std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.lua_ctx
+                    .vrm_state
+                    .mic_rms_bits
+                    .store(0.0_f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            let run_springs = if self.vtuber_studio.enabled && self.vtuber_studio.spring_half_rate {
+                self.vtuber_studio.spring_tick_parity = !self.vtuber_studio.spring_tick_parity;
+                self.vtuber_studio.spring_tick_parity
+            } else {
+                true
+            };
+            if run_springs {
+                let spring_dt = if self.vtuber_studio.enabled && self.vtuber_studio.spring_half_rate {
+                    dt * 2.0
+                } else {
+                    dt
+                };
+                crate::vrm::anim_player::update_vrm_animations_system(&mut self.world, spring_dt);
+                crate::vrm::spring_bone::update_spring_bones_system(&mut self.world, spring_dt);
+            }
+
             // Handle pending rig commands from Lua
             let pending_rig_cmds = if let Ok(mut r) = self.lua_ctx.pending_rig_commands.lock() {
                 std::mem::take(&mut *r)
@@ -5586,6 +7425,44 @@ impl EngineState {
                                             .get::<&mut crate::procedural_rig::ProceduralRig>(e)
                                     {
                                         rig.trigger_recoil(strength);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    scripting::RigCommand::AttachPart {
+                        entity_id,
+                        bone_name,
+                        part_entity_id,
+                        offset,
+                    } => {
+                        for entity_ref in self.world.iter() {
+                            if let Some(meta) = entity_ref.get::<&EntityMeta>() {
+                                if meta.id == entity_id {
+                                    let e = entity_ref.entity();
+                                    if let Ok(mut rig) =
+                                        self.world.get::<&mut crate::procedural_rig::ProceduralRig>(e)
+                                    {
+                                        rig.attach_part(&bone_name, &part_entity_id, offset);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    scripting::RigCommand::DetachPart {
+                        entity_id,
+                        part_entity_id,
+                    } => {
+                        for entity_ref in self.world.iter() {
+                            if let Some(meta) = entity_ref.get::<&EntityMeta>() {
+                                if meta.id == entity_id {
+                                    let e = entity_ref.entity();
+                                    if let Ok(mut rig) =
+                                        self.world.get::<&mut crate::procedural_rig::ProceduralRig>(e)
+                                    {
+                                        rig.detach_part(&part_entity_id);
                                     }
                                     break;
                                 }
@@ -6330,7 +8207,45 @@ impl EngineState {
         let raw_messages = self.net.receive_messages();
         let mut user_messages = Vec::new();
 
+        // Drain outbound proximity audio over renet
+        let outbound_pa = if let Ok(mut q) = self.lua_ctx.pending_net_proximity_audio.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        };
+        for pa in outbound_pa {
+            if self.net.is_connected() {
+                if let Ok(payload) = pa.to_bytes() {
+                    let mut pkt = Vec::with_capacity(4 + payload.len());
+                    pkt.extend_from_slice(b"PAUD");
+                    pkt.extend_from_slice(&payload);
+                    if self.net.is_server() {
+                        self.net.broadcast_message(net::CHANNEL_UNRELIABLE, &pkt);
+                    } else {
+                        self.net.send(net::CHANNEL_UNRELIABLE, &pkt);
+                    }
+                }
+            }
+        }
+
         for (from_client, channel, bytes) in raw_messages {
+            if bytes.starts_with(b"PAUD") {
+                if let Ok(pa) = net::ProximityAudioMsg::from_bytes(&bytes[4..]) {
+                    if let Ok(audio) = self.audio.lock() {
+                        let listener = self.camera.eye.to_array();
+                        if pa.sound_or_tone.ends_with(".wav") || pa.sound_or_tone.ends_with(".ogg") {
+                            let _ = audio.play_sound_3d(&pa.sound_or_tone, pa.pos, listener, pa.max_dist, pa.vol, Some("sfx"));
+                        } else {
+                            let dist = (glam::Vec3::from(pa.pos) - self.camera.eye).length();
+                            let att = (1.0 - dist / pa.max_dist).clamp(0.0, 1.0);
+                            if att > 0.01 {
+                                let _ = audio.play_tone_bus(pa.freq, pa.freq, "sine", pa.dur, pa.vol * att, "sfx");
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             if channel == net::CHANNEL_UNRELIABLE && self.net.is_client() {
                 if let Ok(snap) = net::WorldSnapshotMessage::from_bytes(&bytes) {
                     for esnap in snap.entities {
@@ -6400,30 +8315,67 @@ impl EngineState {
             &mut self.logs,
         );
 
-        // Update camera follow (smooth lerp towards target entity world position)
-        if let Some((ref target_id, offset, smoothness)) = self.camera.follow_target.clone() {
-            let target_pos = {
-                let mut found = None;
-                for entity_ref in self.world.iter() {
-                    if let Some(meta) = entity_ref.get::<&EntityMeta>() {
-                        if meta.id == *target_id {
-                            if let Some((_, pos)) = world_transforms.get(&entity_ref.entity()) {
-                                found = Some(*pos);
-                            } else if let Some(t) = entity_ref.get::<&Transform>() {
-                                found = Some(t.position);
-                            }
-                            break;
-                        }
+        // Step Camera Spline if active
+        if let Ok(mut pending) = self.lua_ctx.pending_cam_spline.lock() {
+            if let Some(cmd) = pending.take() {
+                match cmd {
+                    scripting::CamSplineCmd::Play { points, targets, duration, loop_spline } => {
+                        self.cam_spline = camera::CamSpline {
+                            points: points.into_iter().map(Vec3::from).collect(),
+                            targets: targets.into_iter().map(Vec3::from).collect(),
+                            duration,
+                            elapsed: 0.0,
+                            active: true,
+                            loop_spline,
+                        };
+                    }
+                    scripting::CamSplineCmd::Stop => {
+                        self.cam_spline.active = false;
                     }
                 }
-                found
-            };
+            }
+        }
+        if !self.is_paused {
+            self.cam_spline.step(dt, &mut self.camera);
+        }
+        if let Ok(mut pending_fov) = self.lua_ctx.pending_cam_fov.lock() {
+            if let Some((deg, spd)) = pending_fov.take() {
+                self.camera.target_fovy = Some(deg.to_radians());
+                self.camera.fov_smooth_speed = spd;
+            }
+        }
+        if !self.is_paused {
+            self.camera.step_fov(dt);
+        }
+
+        let mut entity_id_map: HashMap<String, hecs::Entity> = HashMap::with_capacity(self.world.len() as usize);
+        if let Ok(mut poses) = self.lua_ctx.entity_poses.write() {
+            poses.clear();
+            for er in self.world.iter() {
+                if let Some(meta) = er.get::<&EntityMeta>() {
+                    entity_id_map.insert(meta.id.clone(), er.entity());
+                    let pos = world_transforms.get(&er.entity()).map(|(_, p)| p.to_array()).or_else(|| er.get::<&Transform>().map(|t| t.position.to_array()));
+                    let rot = er.get::<&Transform>().map(|t| t.rotation.to_array()).unwrap_or([0.0; 3]);
+                    if let Some(p) = pos {
+                        poses.insert(meta.id.clone(), (p, rot));
+                    }
+                }
+            }
+        }
+
+        // Update camera follow (smooth lerp towards target entity world position)
+        if !self.is_paused {
+        if let Some((ref target_id, offset, smoothness)) = self.camera.follow_target.clone() {
+            let target_pos = entity_id_map.get(target_id).and_then(|&ent| {
+                world_transforms.get(&ent).map(|(_, p)| *p).or_else(|| self.world.get::<&Transform>(ent).ok().map(|t| t.position))
+            });
             if let Some(pos) = target_pos {
                 let target_eye = pos + offset;
                 let lerp_factor = (smoothness * dt * 10.0).clamp(0.0, 1.0);
                 self.camera.eye = self.camera.eye.lerp(target_eye, lerp_factor);
                 self.camera.target = self.camera.target.lerp(pos, lerp_factor);
             }
+        }
         }
 
         // Update camera shake
@@ -6451,6 +8403,18 @@ impl EngineState {
             .unwrap_or("exponential");
         let fog_start = self.environment_settings.fog_start.unwrap_or(0.0);
         let fog_end = self.environment_settings.fog_end.unwrap_or(100.0);
+
+        self.gpu.player_pos = [0.0, -1000.0, 0.0, 0.0];
+        if self.play_mode == PlayMode::Play {
+            for r in self.world.iter() {
+                if let (Some(m), Some(tf)) = (r.get::<&EntityMeta>(), r.get::<&Transform>()) {
+                    if m.id == "player" {
+                        self.gpu.player_pos = [tf.position.x, tf.position.y, tf.position.z, 1.0];
+                        break;
+                    }
+                }
+            }
+        }
 
         self.gpu.update_camera_with_environment_fog(
             &self.camera,
@@ -6532,6 +8496,90 @@ impl EngineState {
             lights_uniform.lights[idx] = raw;
         }
         lights_uniform.num_lights = light_count;
+        if self.workspace == EditorWorkspace::Modeler && self.forge_softbox_lighting {
+            // Bright Softbox Clay/Toy Studio Lighting
+            lights_uniform.lights[0] = renderer::LightRaw {
+                position: [-2.0, 3.2, 3.0],
+                radius: 18.0,
+                color: [1.0, 0.99, 0.98],
+                intensity: 2.6,
+                direction: [0.0, -1.0, 0.0],
+                inner_cone: 0.0,
+                outer_cone: 0.0,
+                light_type: 0.0,
+                _pad: [0.0; 2],
+            };
+            lights_uniform.lights[1] = renderer::LightRaw {
+                position: [2.4, 2.8, 2.8],
+                radius: 18.0,
+                color: [0.96, 0.98, 1.0],
+                intensity: 2.3,
+                direction: [0.0, -1.0, 0.0],
+                inner_cone: 0.0,
+                outer_cone: 0.0,
+                light_type: 0.0,
+                _pad: [0.0; 2],
+            };
+            lights_uniform.lights[2] = renderer::LightRaw {
+                position: [0.0, 1.2, -3.0],
+                radius: 16.0,
+                color: [0.95, 0.96, 1.0],
+                intensity: 1.8,
+                direction: [0.0, -1.0, 0.0],
+                inner_cone: 0.0,
+                outer_cone: 0.0,
+                light_type: 0.0,
+                _pad: [0.0; 2],
+            };
+            lights_uniform.lights[3] = renderer::LightRaw {
+                position: [0.0, -1.5, 2.5],
+                radius: 14.0,
+                color: [1.0, 0.98, 0.96],
+                intensity: 1.1,
+                direction: [0.0, 1.0, 0.0],
+                inner_cone: 0.0,
+                outer_cone: 0.0,
+                light_type: 0.0,
+                _pad: [0.0; 2],
+            };
+            lights_uniform.num_lights = 4;
+        } else if self.workspace == EditorWorkspace::Modeler && self.forge_studio_lighting {
+            // 3-Point Studio Lighting Rig (Key, Fill, Rim)
+            lights_uniform.lights[0] = renderer::LightRaw {
+                position: [-2.2, 2.8, 2.6],
+                radius: 14.0,
+                color: [1.0, 0.94, 0.88],
+                intensity: 3.4,
+                direction: [0.0, -1.0, 0.0],
+                inner_cone: 0.0,
+                outer_cone: 0.0,
+                light_type: 0.0,
+                _pad: [0.0; 2],
+            };
+            lights_uniform.lights[1] = renderer::LightRaw {
+                position: [2.6, 1.5, 1.8],
+                radius: 12.0,
+                color: [0.75, 0.86, 1.0],
+                intensity: 1.5,
+                direction: [0.0, -1.0, 0.0],
+                inner_cone: 0.0,
+                outer_cone: 0.0,
+                light_type: 0.0,
+                _pad: [0.0; 2],
+            };
+            lights_uniform.lights[2] = renderer::LightRaw {
+                position: [0.2, 2.7, -2.5],
+                radius: 12.0,
+                color: [0.95, 0.97, 1.0],
+                intensity: 2.8,
+                direction: [0.0, -1.0, 0.0],
+                inner_cone: 0.0,
+                outer_cone: 0.0,
+                light_type: 0.0,
+                _pad: [0.0; 2],
+            };
+            lights_uniform.num_lights = 3;
+        }
         self.gpu.update_lights(&lights_uniform);
 
         // Drain pending trails from Lua
@@ -6715,6 +8763,114 @@ impl EngineState {
             }
         }
 
+        if self.workspace == EditorWorkspace::Modeler {
+            let mut push_line = |a: [f32; 3], b: [f32; 3], col: [f32; 4]| {
+                debug_line_vertices.push(renderer::Vertex { position: a, normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0], color: col });
+                debug_line_vertices.push(renderer::Vertex { position: b, normal: [0.0, 1.0, 0.0], uv: [1.0, 1.0], color: col });
+            };
+            // Ground reference grid (-4m to +4m)
+            for g in -4..=4 {
+                let f = g as f32;
+                let col = if g == 0 { [0.35, 0.42, 0.55, 0.8] } else { [0.22, 0.25, 0.30, 0.45] };
+                push_line([f, 0.0, -4.0], [f, 0.0, 4.0], col);
+                push_line([-4.0, 0.0, f], [4.0, 0.0, f], col);
+            }
+            // Selected part axis triad + AABB highlight
+            if let Some(idx) = self.forge_selected_part {
+                if let Some(part) = self.forge_recipe.parts.get(idx) {
+                    let p = part.position;
+                    let ax = 0.65;
+                    push_line(p, [p[0] + ax, p[1], p[2]], [1.0, 0.25, 0.25, 1.0]);
+                    push_line(p, [p[0], p[1] + ax, p[2]], [0.25, 1.0, 0.35, 1.0]);
+                    push_line(p, [p[0], p[1], p[2] + ax], [0.25, 0.55, 1.0, 1.0]);
+                    let pm = part.build_mesh();
+                    if !pm.positions.is_empty() {
+                        let (mut mn, mut mx) = ([f32::MAX; 3], [f32::MIN; 3]);
+                        for v in &pm.positions {
+                            for k in 0..3 {
+                                mn[k] = mn[k].min(v[k]);
+                                mx[k] = mx[k].max(v[k]);
+                            }
+                        }
+                        let c = [0.25, 0.85, 1.0, 0.9];
+                        let corners = [
+                            [mn[0], mn[1], mn[2]], [mx[0], mn[1], mn[2]],
+                            [mx[0], mn[1], mx[2]], [mn[0], mn[1], mx[2]],
+                            [mn[0], mx[1], mn[2]], [mx[0], mx[1], mn[2]],
+                            [mx[0], mx[1], mx[2]], [mn[0], mx[1], mx[2]],
+                        ];
+                        for i in 0..4 {
+                            push_line(corners[i], corners[(i + 1) % 4], c);
+                            push_line(corners[i + 4], corners[4 + (i + 1) % 4], c);
+                            push_line(corners[i], corners[i + 4], c);
+                        }
+                    }
+                }
+            }
+            // Quad topology wireframe overlay in Modeler
+            if self.forge_quad_overlay {
+                let wire_col = [0.10, 0.12, 0.16, 0.85];
+                for &(p0, p1) in &self.forge_quad_wire_lines {
+                    push_line(p0, p1, wire_col);
+                }
+            }
+            // Sculpt brush 3D ring gizmo
+            if self.forge_sculpt_mode {
+                if let Some((hp, hn)) = self.forge_sculpt_hover {
+                    let draw_ring = |center: Vec3, norm: Vec3, col: [f32; 4], push: &mut dyn FnMut([f32; 3], [f32; 3], [f32; 4])| {
+                        let n = norm.normalize_or_zero();
+                        let up_ref = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                        let t1 = n.cross(up_ref).normalize_or_zero();
+                        let t2 = n.cross(t1).normalize_or_zero();
+                        let r = self.forge_sculpt_radius;
+                        let segs = 24;
+                        for i in 0..segs {
+                            let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                            let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                            let p0 = center + (t1 * a0.cos() + t2 * a0.sin()) * r + n * 0.005;
+                            let p1 = center + (t1 * a1.cos() + t2 * a1.sin()) * r + n * 0.005;
+                            push([p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z], col);
+                        }
+                    };
+                    draw_ring(hp, hn, [0.2, 0.95, 1.0, 0.95], &mut push_line);
+                    if self.forge_sculpt_symmetry && hp.x.abs() > 0.01 {
+                        draw_ring(Vec3::new(-hp.x, hp.y, hp.z), Vec3::new(-hn.x, hn.y, hn.z), [1.0, 0.35, 0.85, 0.8], &mut push_line);
+                    }
+                }
+            }
+        }
+
+        if self.lua_ctx.debug_draw_nav.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(grid) = self.lua_ctx.nav_grid.read() {
+                let cs = grid.cell_size;
+                let half = cs * 0.45;
+                let cx = self.camera.eye.x;
+                let cz = self.camera.eye.z;
+                for gz in 0..grid.height {
+                    for gx in 0..grid.width {
+                        if grid.is_blocked(gx, gz) {
+                            let (wx, wz) = grid.grid_to_world(gx, gz);
+                            if (wx - cx).abs() > 32.0 || (wz - cz).abs() > 32.0 {
+                                continue;
+                            }
+                            let c = [1.0, 0.25, 0.2, 1.0];
+                            let y = 0.08;
+                            let pts = [
+                                [wx - half, y, wz - half],
+                                [wx + half, y, wz - half],
+                                [wx + half, y, wz + half],
+                                [wx - half, y, wz + half],
+                            ];
+                            for k in 0..4 {
+                                debug_line_vertices.push(renderer::Vertex { position: pts[k], normal: [0.0, 1.0, 0.0], uv: [0.0, 0.0], color: c });
+                                debug_line_vertices.push(renderer::Vertex { position: pts[(k + 1) % 4], normal: [0.0, 1.0, 0.0], uv: [1.0, 1.0], color: c });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         self.frame_metrics.begin(profiling::FrameStage::BatchBuild);
 
         // Collect instances by mesh type, material key, and blend mode
@@ -6845,46 +9001,232 @@ impl EngineState {
                         emissive_val = emissive_val.max(1.0);
                     }
                 }
-                let raw = InstanceRaw {
-                    model: model_mat,
-                    color: mesh.color,
-                    extra: [emissive_val, scroll[0], scroll[1], wire_flag],
-                    fresnel,
-                    uv_offset,
-                    uv_scale,
-                    pbr_params,
+                let sss_wrap = if wire_flag == 0.0 {
+                    entity_ref.get::<&ecs::PbrMaterial>().map(|p| p.subsurface_wrap.clamp(0.0, 0.95)).unwrap_or(0.0)
+                } else {
+                    wire_flag
                 };
                 let blend_mode = mesh
                     .blend_mode
                     .clone()
                     .unwrap_or_else(|| "opaque".to_string());
-                instances_by_batch
-                    .entry((mesh.mesh_type.clone(), mat_key, blend_mode))
-                    .or_default()
-                    .push(raw);
+                if let Some(sub_keys) = self.gpu.gltf_submeshes.get(&mesh.mesh_type) {
+                    for sk in sub_keys {
+                        let smat = self.gpu.gltf_materials.get(sk);
+                        let mut sk_key = mat_key.clone();
+                        let mut sk_pbr = pbr_params;
+                        if let Some(gm) = smat {
+                            if sk_key.diffuse.is_none() { sk_key.diffuse = gm.diffuse.clone(); }
+                            if sk_key.normal.is_none() { sk_key.normal = gm.normal.clone(); }
+                            if sk_key.metallic_roughness.is_none() { sk_key.metallic_roughness = gm.metallic_roughness.clone(); }
+                            if sk_key.emissive.is_none() { sk_key.emissive = gm.emissive.clone(); }
+                            sk_pbr[0] = gm.metallic;
+                            sk_pbr[1] = gm.roughness;
+                        }
+                        instances_by_batch
+                            .entry((sk.clone(), sk_key, blend_mode.clone()))
+                            .or_default()
+                            .push(InstanceRaw {
+                                model: model_mat,
+                                color: mesh.color,
+                                extra: [emissive_val, scroll[0], scroll[1], sss_wrap],
+                                fresnel,
+                                uv_offset,
+                                uv_scale,
+                                pbr_params: sk_pbr,
+                            });
+                    }
+                } else {
+                    let raw = InstanceRaw {
+                        model: model_mat,
+                        color: mesh.color,
+                        extra: [emissive_val, scroll[0], scroll[1], sss_wrap],
+                        fresnel,
+                        uv_offset,
+                        uv_scale,
+                        pbr_params,
+                    };
+                    instances_by_batch
+                        .entry((mesh.mesh_type.clone(), mat_key, blend_mode))
+                        .or_default()
+                        .push(raw);
+                }
+            }
+        }
+
+        // GPU-instanced Blob Shadows & Decals (3D depth-tested quads)
+        {
+            let mut has_quads = false;
+            if let Ok(shadows) = self.lua_ctx.blob_shadows.read() {
+                if !shadows.is_empty() {
+                    has_quads = true;
+                    for sh in shadows.values() {
+                        let mut pos = None;
+                        for er in self.world.iter() {
+                            if let Some(meta) = er.get::<&EntityMeta>() {
+                                if meta.id == sh.entity_id {
+                                    pos = world_transforms.get(&er.entity()).map(|(_, p)| *p).or_else(|| er.get::<&Transform>().map(|t| t.position));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(p) = pos {
+                            let m = glam::Mat4::from_scale_rotation_translation(
+                                Vec3::new(sh.radius * 2.0, sh.radius * 2.0, 1.0),
+                                glam::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+                                Vec3::new(p.x, sh.ground_y + 0.02, p.z),
+                            );
+                            instances_by_batch
+                                .entry(("quad".to_string(), renderer::MaterialKey::simple(None), "transparent".to_string()))
+                                .or_default()
+                                .push(InstanceRaw {
+                                    model: m.to_cols_array_2d(),
+                                    color: [0.02, 0.02, 0.04, sh.opacity],
+                                    extra: [0.0, 1.0, 0.0, 0.0],
+                                    fresnel: [0.0; 4],
+                                    uv_offset: [0.0, 0.0],
+                                    uv_scale: [1.0, 1.0],
+                                    pbr_params: [0.0, 1.0, 1.0, 1.0],
+                                });
+                        }
+                    }
+                }
+            }
+            if let Ok(mut decals) = self.lua_ctx.decals.lock() {
+                decals.retain_mut(|d| {
+                    d.remaining -= dt;
+                    d.remaining > 0.0
+                });
+                if !decals.is_empty() {
+                    has_quads = true;
+                    for d in decals.iter() {
+                        let n = Vec3::from(d.normal).normalize_or_zero();
+                        let rot = if n.length_squared() > 0.1 {
+                            glam::Quat::from_rotation_arc(Vec3::Z, n)
+                        } else {
+                            glam::Quat::IDENTITY
+                        };
+                        let m = glam::Mat4::from_scale_rotation_translation(
+                            Vec3::new(d.size, d.size, 1.0),
+                            rot,
+                            Vec3::from(d.position) + n * 0.015,
+                        );
+                        instances_by_batch
+                            .entry(("quad".to_string(), renderer::MaterialKey::simple(None), "transparent".to_string()))
+                            .or_default()
+                            .push(InstanceRaw {
+                                model: m.to_cols_array_2d(),
+                                color: d.color,
+                                extra: [0.0, 1.0, 0.0, 0.0],
+                                fresnel: [0.0; 4],
+                                uv_offset: [0.0, 0.0],
+                                uv_scale: [1.0, 1.0],
+                                pbr_params: [0.0, 1.0, 1.0, 1.0],
+                            });
+                    }
+                }
+            }
+            if has_quads {
+                self.gpu.ensure_mesh("quad");
             }
         }
 
         if self.workspace == EditorWorkspace::Modeler {
-            let forge_mesh = self.forge_recipe.build_mesh();
-            self.gpu.insert_forge_mesh("forge_preview", &forge_mesh);
-            let raw = InstanceRaw {
-                model: glam::Mat4::IDENTITY.to_cols_array_2d(),
-                color: [1.0, 1.0, 1.0, 1.0],
-                extra: [0.0, 0.0, 0.0, 0.0],
-                fresnel: [0.0, 0.0, 0.0, 0.0],
-                uv_offset: [0.0, 0.0],
-                uv_scale: [1.0, 1.0],
-                pbr_params: [0.0, 0.5, 1.0, 1.0],
-            };
-            instances_by_batch
-                .entry((
-                    "forge_preview".to_string(),
-                    renderer::MaterialKey::simple(None),
-                    "opaque".to_string(),
-                ))
-                .or_default()
-                .push(raw);
+            instances_by_batch.clear();
+            if self.forge_dirty {
+                let mut submeshes = if self.forge_isolate_selected {
+                    if let Some(idx) = self.forge_selected_part {
+                        if let Some(part) = self.forge_recipe.parts.get(idx) {
+                            vec![(part.build_mesh(), part.material.clone())]
+                        } else {
+                            self.forge_recipe.build_submeshes()
+                        }
+                    } else {
+                        self.forge_recipe.build_submeshes()
+                    }
+                } else {
+                    self.forge_recipe.build_submeshes()
+                };
+
+                let mut v_cnt = 0usize;
+                let mut t_cnt = 0usize;
+                let (mut mn, mut mx) = ([f32::MAX; 3], [f32::MIN; 3]);
+                for (m, _) in &submeshes {
+                    v_cnt += m.positions.len();
+                    t_cnt += m.indices.len() / 3;
+                    for p in &m.positions {
+                        for k in 0..3 {
+                            mn[k] = mn[k].min(p[k]);
+                            mx[k] = mx[k].max(p[k]);
+                        }
+                    }
+                }
+                if self.forge_recipe.normalize_pivot && !self.forge_isolate_selected && v_cnt > 0 && mn[1].is_finite() {
+                    let shift_y = -mn[1];
+                    mn[1] += shift_y;
+                    mx[1] += shift_y;
+                    for (m, _) in &mut submeshes {
+                        for p in &mut m.positions {
+                            p[1] += shift_y;
+                        }
+                    }
+                }
+                let size = if v_cnt > 0 {
+                    [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]]
+                } else {
+                    [0.0; 3]
+                };
+                self.forge_stats = (v_cnt, t_cnt, size);
+                self.forge_submeshes.clear();
+                self.forge_quad_wire_lines.clear();
+                for (i, (m, mat)) in submeshes.into_iter().enumerate() {
+                    if m.positions.is_empty() || m.indices.is_empty() {
+                        continue;
+                    }
+                    self.forge_quad_wire_lines
+                        .extend(crate::modeler::extract_quad_wireframe_edges(&m));
+                    let key = format!("forge_preview_{}", i);
+                    self.gpu.insert_forge_mesh(&key, &m);
+                    self.forge_submeshes.push((key, mat));
+                }
+                self.forge_dirty = false;
+            }
+            for (key, mat_opt) in &self.forge_submeshes {
+                let (metallic, roughness, emissive) = if let Some(m) = mat_opt {
+                    (m.metallic, m.roughness, m.emissive.iter().copied().fold(0.0f32, f32::max))
+                } else {
+                    (0.0, 0.5, 0.0)
+                };
+                let sss_or_wire = if self.forge_wireframe {
+                    2.0
+                } else if metallic < 0.05 && roughness >= 0.35 && mat_opt.is_some() {
+                    0.28
+                } else {
+                    0.0
+                };
+                let (inst_col, inst_rough, inst_metal) = if self.forge_clay_mode {
+                    ([0.88, 0.87, 0.85, 1.0], 0.72, 0.0)
+                } else {
+                    ([1.0, 1.0, 1.0, 1.0], roughness, metallic)
+                };
+                let raw = InstanceRaw {
+                    model: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                    color: inst_col,
+                    extra: [if self.forge_clay_mode { 0.0 } else { emissive }, 0.0, 0.0, sss_or_wire],
+                    fresnel: [0.0, 0.0, 0.0, 0.0],
+                    uv_offset: [0.0, 0.0],
+                    uv_scale: [1.0, 1.0],
+                    pbr_params: [inst_metal, inst_rough, 1.0, 1.0],
+                };
+                instances_by_batch
+                    .entry((
+                        key.clone(),
+                        renderer::MaterialKey::simple(None),
+                        "opaque".to_string(),
+                    ))
+                    .or_default()
+                    .push(raw);
+            }
         }
 
         self.last_draw_calls = instances_by_batch.len();
@@ -7009,8 +9351,14 @@ impl EngineState {
                                 let visible_elems: Vec<_> = elements.iter().filter(|el| !hidden.contains(el.id())).cloned().collect();
                                 let ptr_over = ui.ctx().input(|i| i.pointer.hover_pos()).map(|p| game_ui::hit_test_ui(&visible_elems, &hidden, viewport_rect, p)).unwrap_or(false);
                                 self.lua_ctx.pointer_over_ui.store(ptr_over, std::sync::atomic::Ordering::SeqCst);
-                                game_ui::render_declarative_ui(ui.ctx(), &painter, viewport_rect, &visible_elems, &self.lua_ctx.pending_button_clicks, &mut self.ui_texture_cache, Some(&self.gpu.rtt_registry));
+                                let rtt_effs = self.lua_ctx.rtt_effects.read().ok();
+                                game_ui::render_declarative_ui_with_effects(ui.ctx(), &painter, viewport_rect, &visible_elems, &self.lua_ctx.pending_button_clicks, &mut self.ui_texture_cache, Some(&self.gpu.rtt_registry), rtt_effs.as_deref());
+                                if let (Ok(grid), Ok(poses)) = (self.lua_ctx.nav_grid.read(), self.lua_ctx.entity_poses.read()) {
+                                    game_ui::render_minimap_overlays(&painter, viewport_rect, &visible_elems, &grid, &poses);
+                                }
                             }
+                            render_world_texts(&painter, viewport_rect, &self.camera, &self.lua_ctx.world_texts);
+                            render_gameplay_overlays(&painter, ui.ctx(), viewport_rect, &self.camera, &self.lua_ctx.interact_prompts, &self.lua_ctx.objectives, &self.lua_ctx.active_dialogue, &self.lua_ctx.pending_dialogue_choices);
 
                             if let Ok(labels) = self.lua_ctx.world_labels.read() {
                                 for label in labels.values() {
@@ -7079,6 +9427,148 @@ impl EngineState {
 
                             // F3 Profiler Overlay (Standalone)
                             self.render_profiler_overlay(ui, viewport_rect);
+
+                            // VtuberDif Modern Studio UI
+                            if self.vtuber_studio.enabled {
+                                let over_ui = ui.ctx().egui_wants_pointer_input();
+                                let typing_or_remapping = ui.ctx().egui_wants_keyboard_input()
+                                    || self.vtuber_studio.listening_hotkey.is_some();
+                                let hk = self.vtuber_studio.hotkeys.clone();
+                                let (hk_ui, hk_rec, hk_cam, hk_hands, hk_expr, orbit_delta, pan_delta, scroll_y) = ui.ctx().input(|i| {
+                                    let hit = |name: &str| -> bool {
+                                        !typing_or_remapping
+                                            && crate::vrm::studio_ui::str_to_egui_key(name)
+                                                .map_or(false, |k| i.key_pressed(k))
+                                    };
+                                    let h = hit(&hk.toggle_ui);
+                                    let r = hit(&hk.recenter);
+                                    let wc = hit(&hk.toggle_webcam);
+                                    let mh = hit(&hk.toggle_hands);
+                                    let expr = if hit(&hk.expr_neutral) {
+                                        Some("")
+                                    } else if hit(&hk.expr_happy) {
+                                        Some("happy")
+                                    } else if hit(&hk.expr_surprised) {
+                                        Some("surprised")
+                                    } else if hit(&hk.expr_angry) {
+                                        Some("angry")
+                                    } else if hit(&hk.expr_sad) {
+                                        Some("sad")
+                                    } else if hit(&hk.expr_wink) {
+                                        Some("blinkLeft")
+                                    } else {
+                                        None
+                                    };
+                                    let orb = if !over_ui && i.pointer.secondary_down() {
+                                        i.pointer.delta()
+                                    } else {
+                                        egui::Vec2::ZERO
+                                    };
+                                    let pan = if !over_ui && (i.pointer.middle_down() || i.pointer.primary_down()) {
+                                        i.pointer.delta()
+                                    } else {
+                                        egui::Vec2::ZERO
+                                    };
+                                    let scr = if !over_ui { i.smooth_scroll_delta.y } else { 0.0 };
+                                    (h, r, wc, mh, expr, orb, pan, scr)
+                                });
+                                let mut hk_actions = Vec::new();
+                                if hk_ui {
+                                    self.vtuber_studio.ui_visible = !self.vtuber_studio.ui_visible;
+                                }
+                                if hk_rec {
+                                    if let Some(tr) = &self.webcam_tracker {
+                                        tr.recenter();
+                                    }
+                                }
+                                if hk_cam {
+                                    let next = !self.vtuber_studio.webcam_config.enabled;
+                                    hk_actions.push(crate::vrm::studio_ui::StudioAction::ToggleWebcam(next));
+                                }
+                                if hk_hands {
+                                    self.vtuber_studio.webcam_config.hand_tracking_enabled =
+                                        !self.vtuber_studio.webcam_config.hand_tracking_enabled;
+                                    hk_actions.push(crate::vrm::studio_ui::StudioAction::UpdateWebcamConfig);
+                                }
+                                if let Some(key) = hk_expr {
+                                    if let Some(prev) = self.vtuber_studio.active_expression.take() {
+                                        if !prev.is_empty() {
+                                            hk_actions.push(crate::vrm::studio_ui::StudioAction::SetExpression(prev.clone(), 0.0));
+                                        }
+                                        if prev == key {
+                                            // Toggle off if pressing the same expression hotkey again
+                                        } else if !key.is_empty() {
+                                            self.vtuber_studio.active_expression = Some(key.to_string());
+                                            hk_actions.push(crate::vrm::studio_ui::StudioAction::SetExpression(key.to_string(), 1.0));
+                                        }
+                                    } else if !key.is_empty() {
+                                        self.vtuber_studio.active_expression = Some(key.to_string());
+                                        hk_actions.push(crate::vrm::studio_ui::StudioAction::SetExpression(key.to_string(), 1.0));
+                                    }
+                                }
+                                if !hk_actions.is_empty() {
+                                    self.execute_vtuber_studio_actions(hk_actions);
+                                }
+                                if orbit_delta != egui::Vec2::ZERO {
+                                    self.camera.orbit(orbit_delta.x, orbit_delta.y);
+                                    self.gpu.update_camera(&self.camera);
+                                    self.vtuber_studio.prefs_dirty = true;
+                                }
+                                if pan_delta != egui::Vec2::ZERO {
+                                    let fwd = (self.camera.target - self.camera.eye).normalize_or_zero();
+                                    let right = fwd.cross(Vec3::Y).normalize_or_zero();
+                                    let up = right.cross(fwd).normalize_or_zero();
+                                    let dist = (self.camera.eye - self.camera.target).length().max(0.25);
+                                    let shift = (-right * pan_delta.x + up * pan_delta.y) * (dist * 0.0018);
+                                    self.camera.eye += shift;
+                                    self.camera.target += shift;
+                                    self.vtuber_studio.camera_height = self.camera.target.y;
+                                    self.gpu.update_camera(&self.camera);
+                                    self.vtuber_studio.prefs_dirty = true;
+                                }
+                                if scroll_y.abs() > 0.01 {
+                                    let offset = self.camera.eye - self.camera.target;
+                                    let dist = offset.length().max(0.22);
+                                    let dir = offset / dist;
+                                    let new_dist = (dist * (1.0 - scroll_y * 0.0028)).clamp(0.22, 5.0);
+                                    self.camera.eye = self.camera.target + dir * new_dist;
+                                    self.vtuber_studio.camera_distance = new_dist;
+                                    self.gpu.update_camera(&self.camera);
+                                    self.vtuber_studio.prefs_dirty = true;
+                                }
+
+                                let mic_rms = self
+                                    .lipsync
+                                    .as_ref()
+                                    .map(|l| l.analyzer.last_rms())
+                                    .unwrap_or(0.0);
+                                let vmc_conn = self
+                                    .vmc_receiver
+                                    .as_ref()
+                                    .map(|v| v.is_connected())
+                                    .unwrap_or(false);
+                                let actions = crate::vrm::studio_ui::render_vtuber_studio_ui(
+                                    ui.ctx(),
+                                    &mut self.vtuber_studio,
+                                    self.webcam_tracker.as_ref(),
+                                    mic_rms,
+                                    vmc_conn,
+                                );
+                                if !actions.is_empty() {
+                                    self.execute_vtuber_studio_actions(actions);
+                                }
+                                if self.vtuber_studio.prefs_dirty
+                                    && orbit_delta == egui::Vec2::ZERO
+                                    && pan_delta == egui::Vec2::ZERO
+                                {
+                                    self.vtuber_studio.prefs_dirty = false;
+                                    crate::vrm::studio_ui::save_vtuber_prefs(
+                                        &self.vtuber_studio,
+                                        self.camera.eye.to_array(),
+                                        self.camera.target.to_array(),
+                                    );
+                                }
+                            }
                         });
                     return;
                 }
@@ -7313,6 +9803,7 @@ impl EngineState {
                                 }
                             });
                         });
+
                     });
 
                 // 2. LEFT PANEL: SCENE HIERARCHY
@@ -7322,103 +9813,395 @@ impl EngineState {
                     .show(ui, |ui| {
                         if self.workspace == EditorWorkspace::Modeler {
                             ui.heading("⚒ Asset Forge");
-                            ui.label(egui::RichText::new("Native Parametric 3D Modeler").size(11.0).color(egui::Color32::from_rgb(142, 149, 165)));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} verts · {} tris · {:.2}×{:.2}×{:.2}m",
+                                    self.forge_stats.0,
+                                    self.forge_stats.1,
+                                    self.forge_stats.2[0],
+                                    self.forge_stats.2[1],
+                                    self.forge_stats.2[2]
+                                ))
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(142, 149, 165)),
+                            );
                             ui.separator();
+
+                            // Undo / Redo / Viewport toggles
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.add_enabled(!self.forge_undo_stack.is_empty(), egui::Button::new("↩").small()).on_hover_text("Undo (Ctrl+Z)").clicked() {
+                                    self.forge_undo();
+                                }
+                                if ui.add_enabled(!self.forge_redo_stack.is_empty(), egui::Button::new("↪").small()).on_hover_text("Redo (Ctrl+Y)").clicked() {
+                                    self.forge_redo();
+                                }
+                                if ui.selectable_label(self.forge_wireframe, "Wire").on_hover_text("Toggle Wireframe").clicked() {
+                                    self.forge_wireframe = !self.forge_wireframe;
+                                }
+                                if ui.selectable_label(self.forge_quad_overlay, "Quad").on_hover_text("Clean Quad Topology Overlay").clicked() {
+                                    self.forge_quad_overlay = !self.forge_quad_overlay;
+                                }
+                                if ui.selectable_label(self.forge_clay_mode, "Clay").on_hover_text("Matte Sculpting Clay Shading").clicked() {
+                                    self.forge_clay_mode = !self.forge_clay_mode;
+                                }
+                                if ui.selectable_label(self.forge_studio_lighting, "Studio").on_hover_text("3-Point Studio Lighting").clicked() {
+                                    self.forge_studio_lighting = !self.forge_studio_lighting;
+                                    if self.forge_studio_lighting { self.forge_softbox_lighting = false; }
+                                }
+                                if ui.selectable_label(self.forge_softbox_lighting, "Softbox").on_hover_text("Bright Softbox Lighting").clicked() {
+                                    self.forge_softbox_lighting = !self.forge_softbox_lighting;
+                                    if self.forge_softbox_lighting { self.forge_studio_lighting = false; }
+                                }
+                                if ui.selectable_label(self.forge_sculpt_mode, "🖌 Sculpt").on_hover_text("Interactive 3D Sculpt Mode").clicked() {
+                                    self.forge_sculpt_mode = !self.forge_sculpt_mode;
+                                    self.forge_sculpt_hover = None;
+                                }
+                                if ui.selectable_label(self.forge_isolate_selected, "Solo").on_hover_text("Isolate Selected Part").clicked() {
+                                    self.forge_isolate_selected = !self.forge_isolate_selected;
+                                    self.forge_dirty = true;
+                                }
+                                if ui.small_button("🎯").on_hover_text("Center Camera").clicked() {
+                                    self.camera.target = Vec3::ZERO;
+                                }
+                                if ui.small_button("🆕").on_hover_text("New Empty Model").clicked() {
+                                    self.push_forge_undo();
+                                    self.forge_recipe = crate::modeler::ModelRecipe::default();
+                                    self.forge_selected_part = None;
+                                    self.forge_selected_sdf = None;
+                                    self.forge_dirty = true;
+                                }
+                            });
 
                             ui.horizontal(|ui| {
                                 ui.label("Name:");
                                 ui.text_edit_singleline(&mut self.forge_recipe.name);
                             });
 
+                            ui.horizontal(|ui| {
+                                if ui.small_button("💾 Save .forge.json").clicked() {
+                                    let safe_name = self.forge_recipe.name.trim();
+                                    if !safe_name.is_empty() {
+                                        let path = format!("assets/models/{}.forge.json", safe_name);
+                                        if let Ok(json) = serde_json::to_string_pretty(&self.forge_recipe) {
+                                            if std::fs::write(&path, json).is_ok() {
+                                                self.add_toast(format!("Saved '{}'", path), egui::Color32::from_rgb(34, 197, 94));
+                                            }
+                                        }
+                                    }
+                                }
+                                if ui.small_button("📂 Load .forge.json").clicked() {
+                                    let path = format!("assets/models/{}.forge.json", self.forge_recipe.name.trim());
+                                    if let Ok(txt) = std::fs::read_to_string(&path) {
+                                        if let Ok(rec) = serde_json::from_str::<crate::modeler::ModelRecipe>(&txt) {
+                                            self.push_forge_undo();
+                                            self.forge_recipe = rec;
+                                            self.forge_selected_part = None;
+                                            self.forge_selected_sdf = None;
+                                            self.forge_dirty = true;
+                                            self.add_toast(format!("Loaded '{}'", path), egui::Color32::from_rgb(56, 189, 248));
+                                        }
+                                    } else {
+                                        self.add_toast(format!("Not found: {}", path), egui::Color32::from_rgb(245, 158, 11));
+                                    }
+                                }
+                            });
+
                             ui.add_space(4.0);
-                            ui_theme::collapsible_card(ui, "forge_presets", "Presets", true, |ui| {
+                            ui_theme::collapsible_card(ui, "forge_presets", "Presets", false, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    if ui.button("🚀 Spaceship").clicked() {
-                                        self.forge_recipe = crate::modeler::preset_spaceship();
+                                    let mut load_preset = |recipe: crate::modeler::ModelRecipe| {
+                                        self.push_forge_undo();
+                                        self.forge_recipe = recipe;
                                         self.forge_selected_part = None;
+                                        self.forge_selected_sdf = None;
+                                        self.forge_dirty = true;
+                                    };
+                                    if ui.button("🚀 Spaceship").clicked() {
+                                        load_preset(crate::modeler::preset_spaceship());
                                     }
                                     if ui.button("🪨 Asteroid").clicked() {
-                                        self.forge_recipe = crate::modeler::preset_asteroid();
-                                        self.forge_selected_part = None;
+                                        load_preset(crate::modeler::preset_asteroid());
                                     }
                                     if ui.button("🗼 Turret").clicked() {
-                                        self.forge_recipe = crate::modeler::preset_turret();
-                                        self.forge_selected_part = None;
+                                        load_preset(crate::modeler::preset_turret());
                                     }
                                     if ui.button("👾 Boss").clicked() {
-                                        self.forge_recipe = crate::modeler::preset_boss();
-                                        self.forge_selected_part = None;
+                                        load_preset(crate::modeler::preset_boss());
+                                    }
+                                    if ui.button("🛸 Dyson Ring").clicked() {
+                                        load_preset(crate::modeler::preset_dyson_ring());
+                                    }
+                                    if ui.button("☄ Comet Shard").clicked() {
+                                        load_preset(crate::modeler::preset_comet_shard());
+                                    }
+                                    if ui.button("👩 Character Bust").clicked() {
+                                        load_preset(crate::modeler::preset_character_bust());
+                                    }
+                                    if ui.button("🐰 Chibi Bunny").clicked() {
+                                        load_preset(crate::modeler::preset_chibi_bunny());
                                     }
                                 });
                             });
 
+                            if self.forge_sculpt_mode {
+                                ui.add_space(4.0);
+                                ui_theme::collapsible_card(ui, "forge_sculpt_tools", "🖌 Sculpt Brushes", true, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::Grab, "Grab");
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::Inflate, "Inflate");
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::Smooth, "Smooth");
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::Crease, "Crease");
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::Flatten, "Flatten");
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::Pinch, "Pinch");
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::ClayStrips, "Clay");
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::SnakeHook, "Snake");
+                                        ui.selectable_value(&mut self.forge_sculpt_brush, crate::modeler::SculptBrush::PaintColor, "🎨 Paint");
+                                    });
+                                    if self.forge_sculpt_brush == crate::modeler::SculptBrush::PaintColor {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Brush Color:");
+                                            let mut c = egui::Color32::from_rgba_unmultiplied(
+                                                (self.forge_sculpt_paint_color[0] * 255.0) as u8,
+                                                (self.forge_sculpt_paint_color[1] * 255.0) as u8,
+                                                (self.forge_sculpt_paint_color[2] * 255.0) as u8,
+                                                255,
+                                            );
+                                            if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
+                                                self.forge_sculpt_paint_color = [
+                                                    c.r() as f32 / 255.0,
+                                                    c.g() as f32 / 255.0,
+                                                    c.b() as f32 / 255.0,
+                                                    1.0,
+                                                ];
+                                            }
+                                        });
+                                    }
+                                    ui.add(egui::Slider::new(&mut self.forge_sculpt_radius, 0.03..=0.80).text("Radius"));
+                                    ui.add(egui::Slider::new(&mut self.forge_sculpt_strength, 0.05..=1.0).text("Strength"));
+                                    ui.checkbox(&mut self.forge_sculpt_symmetry, "Symmetry X");
+                                    let mut subdiv_action: Option<(usize, bool)> = None;
+                                    if let Some(idx) = self.forge_selected_part {
+                                        if let Some(part) = self.forge_recipe.parts.get_mut(idx) {
+                                            if part.custom_mesh.is_none() {
+                                                if ui.button("🔨 Convert Part to Sculpt Mesh").clicked() {
+                                                    let baked = part.build_mesh();
+                                                    part.custom_mesh = Some(baked);
+                                                    part.modifiers.clear();
+                                                    part.position = [0.0; 3];
+                                                    part.rotation_deg = [0.0; 3];
+                                                    part.scale = [1.0; 3];
+                                                    self.forge_dirty = true;
+                                                }
+                                            } else {
+                                                ui.horizontal(|ui| {
+                                                    if ui.small_button("➕ Subdivide x1").clicked() {
+                                                        subdiv_action = Some((idx, false));
+                                                    }
+                                                    if ui.small_button("✨ Quad Subdivide").clicked() {
+                                                        subdiv_action = Some((idx, true));
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    } else {
+                                        ui.label(egui::RichText::new("Select a part to sculpt in viewport.").size(11.0).color(egui::Color32::GRAY));
+                                    }
+                                    if let Some((idx, use_quads)) = subdiv_action {
+                                        self.push_forge_undo();
+                                        if let Some(cm) = self.forge_recipe.parts.get_mut(idx).and_then(|p| p.custom_mesh.as_mut()) {
+                                            if use_quads {
+                                                crate::modeler::subdivide_mesh_quads(cm, 1);
+                                            } else {
+                                                cm.subdivide_mesh(1, true);
+                                            }
+                                            self.forge_dirty = true;
+                                        }
+                                    }
+                                });
+                            }
+
                             ui.add_space(4.0);
                             ui_theme::collapsible_card(ui, "forge_add_parts", "Add Primitives", true, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    let mut add_prim = |name_prefix: &str, ptype: &str, col: [f32; 4]| {
-                                        let idx = self.forge_recipe.parts.len() + 1;
-                                        self.forge_recipe.parts.push(crate::modeler::PartDef {
-                                            name: format!("{}_{}", name_prefix, idx),
-                                            primitive: ptype.to_string(),
-                                            points: None,
-                                            position: [0.0, 0.0, 0.0],
-                                            rotation_deg: [0.0, 0.0, 0.0],
-                                            scale: [1.0, 1.0, 1.0],
-                                            color: col,
-                                            mirror_x: false,
-                                            mirror_z: false,
-                                            modifiers: Vec::new(),
-                                        });
-                                        self.forge_selected_part = Some(self.forge_recipe.parts.len() - 1);
-                                    };
-
+                                    let mut added_part: Option<crate::modeler::PartDef> = None;
+                                    let idx = self.forge_recipe.parts.len() + 1;
                                     if ui.button("+ Box").clicked() {
-                                        add_prim("box", "box", [0.7, 0.7, 0.8, 1.0]);
+                                        added_part = Some(crate::modeler::PartDef { name: format!("box_{}", idx), primitive: "box".into(), color: [0.7, 0.7, 0.8, 1.0], ..Default::default() });
                                     }
                                     if ui.button("+ Sphere").clicked() {
-                                        add_prim("sphere", "sphere", [0.3, 0.7, 0.9, 1.0]);
+                                        added_part = Some(crate::modeler::PartDef { name: format!("sphere_{}", idx), primitive: "sphere".into(), color: [0.3, 0.7, 0.9, 1.0], ..Default::default() });
                                     }
                                     if ui.button("+ Cylinder").clicked() {
-                                        add_prim("cylinder", "cylinder", [0.4, 0.8, 0.4, 1.0]);
+                                        added_part = Some(crate::modeler::PartDef { name: format!("cylinder_{}", idx), primitive: "cylinder".into(), color: [0.4, 0.8, 0.4, 1.0], ..Default::default() });
                                     }
                                     if ui.button("+ Cone").clicked() {
-                                        add_prim("cone", "cone", [0.9, 0.6, 0.2, 1.0]);
+                                        added_part = Some(crate::modeler::PartDef { name: format!("cone_{}", idx), primitive: "cone".into(), color: [0.9, 0.6, 0.2, 1.0], ..Default::default() });
                                     }
                                     if ui.button("+ Torus").clicked() {
-                                        add_prim("torus", "torus", [0.9, 0.4, 0.8, 1.0]);
+                                        added_part = Some(crate::modeler::PartDef { name: format!("torus_{}", idx), primitive: "torus".into(), color: [0.9, 0.4, 0.8, 1.0], ..Default::default() });
                                     }
                                     if ui.button("+ Capsule").clicked() {
-                                        add_prim("capsule", "capsule", [0.2, 0.8, 0.7, 1.0]);
+                                        added_part = Some(crate::modeler::PartDef { name: format!("capsule_{}", idx), primitive: "capsule".into(), color: [0.2, 0.8, 0.7, 1.0], ..Default::default() });
                                     }
                                     if ui.button("+ Prism").clicked() {
-                                        add_prim("prism", "prism", [0.8, 0.7, 0.3, 1.0]);
+                                        added_part = Some(crate::modeler::PartDef { name: format!("prism_{}", idx), primitive: "prism".into(), color: [0.8, 0.7, 0.3, 1.0], ..Default::default() });
                                     }
                                     if ui.button("+ Lathe").clicked() {
-                                        add_prim("lathe", "lathe", [0.8, 0.3, 0.5, 1.0]);
+                                        added_part = Some(crate::modeler::PartDef {
+                                            name: format!("lathe_{}", idx),
+                                            primitive: "lathe".into(),
+                                            points: Some(vec![[0.0, 0.0], [0.35, 0.15], [0.45, 0.55], [0.2, 0.95], [0.0, 1.0]]),
+                                            color: [0.8, 0.3, 0.5, 1.0],
+                                            ..Default::default()
+                                        });
+                                    }
+                                    if ui.button("+ Tube").clicked() {
+                                        added_part = Some(crate::modeler::PartDef {
+                                            name: format!("tube_{}", idx),
+                                            primitive: "sweep_tube".into(),
+                                            points_3d: Some(vec![[0.0, 0.0, 0.0], [0.0, 0.5, 0.25], [0.0, 1.0, 0.0]]),
+                                            radii: Some(vec![0.12, 0.09, 0.06]),
+                                            color: [0.65, 0.75, 0.85, 1.0],
+                                            ..Default::default()
+                                        });
+                                    }
+                                    if let Some(p) = added_part {
+                                        self.push_forge_undo();
+                                        self.forge_recipe.parts.push(p);
+                                        self.forge_selected_part = Some(self.forge_recipe.parts.len() - 1);
+                                        self.forge_selected_sdf = None;
+                                        self.forge_dirty = true;
                                     }
                                 });
                             });
 
                             ui.add_space(4.0);
                             ui.label(egui::RichText::new(format!("Parts ({})", self.forge_recipe.parts.len())).strong());
-                            let mut to_delete = None;
-                            egui::ScrollArea::vertical().max_height(250.0).show(ui, |ui| {
+                            let mut part_action: Option<(usize, &str)> = None;
+                            let part_count = self.forge_recipe.parts.len();
+                            egui::ScrollArea::vertical().id_salt("forge_parts_scroll").max_height(210.0).show(ui, |ui| {
                                 for (i, part) in self.forge_recipe.parts.iter().enumerate() {
                                     let is_sel = self.forge_selected_part == Some(i);
                                     ui.horizontal(|ui| {
+                                        let swatch = egui::Color32::from_rgb(
+                                            (part.color[0] * 255.0) as u8,
+                                            (part.color[1] * 255.0) as u8,
+                                            (part.color[2] * 255.0) as u8,
+                                        );
+                                        ui.label(egui::RichText::new("●").color(swatch));
                                         if ui.selectable_label(is_sel, format!("{} ({})", part.name, part.primitive)).clicked() {
                                             self.forge_selected_part = Some(i);
+                                            self.forge_selected_sdf = None;
+                                            if self.forge_isolate_selected {
+                                                self.forge_dirty = true;
+                                            }
                                         }
-                                        if ui.small_button("✖").clicked() {
-                                            to_delete = Some(i);
-                                        }
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ui.small_button("✖").on_hover_text("Delete").clicked() {
+                                                part_action = Some((i, "del"));
+                                            }
+                                            if ui.small_button("📋").on_hover_text("Duplicate").clicked() {
+                                                part_action = Some((i, "dup"));
+                                            }
+                                            if i + 1 < part_count && ui.small_button("▼").on_hover_text("Move Down").clicked() {
+                                                part_action = Some((i, "down"));
+                                            }
+                                            if i > 0 && ui.small_button("▲").on_hover_text("Move Up").clicked() {
+                                                part_action = Some((i, "up"));
+                                            }
+                                        });
                                     });
                                 }
                             });
-                            if let Some(del_idx) = to_delete {
-                                self.forge_recipe.parts.remove(del_idx);
-                                self.forge_selected_part = None;
+                            if let Some((idx, act)) = part_action {
+                                self.push_forge_undo();
+                                match act {
+                                    "del" => {
+                                        self.forge_recipe.parts.remove(idx);
+                                        self.forge_selected_part = None;
+                                    }
+                                    "dup" => {
+                                        let mut cloned = self.forge_recipe.parts[idx].clone();
+                                        cloned.name = format!("{}_copy", cloned.name);
+                                        cloned.position[0] += 0.25;
+                                        self.forge_recipe.parts.insert(idx + 1, cloned);
+                                        self.forge_selected_part = Some(idx + 1);
+                                    }
+                                    "up" if idx > 0 => {
+                                        self.forge_recipe.parts.swap(idx, idx - 1);
+                                        self.forge_selected_part = Some(idx - 1);
+                                    }
+                                    "down" if idx + 1 < self.forge_recipe.parts.len() => {
+                                        self.forge_recipe.parts.swap(idx, idx + 1);
+                                        self.forge_selected_part = Some(idx + 1);
+                                    }
+                                    _ => {}
+                                }
+                                self.forge_dirty = true;
                             }
+
+                            ui.add_space(4.0);
+                            ui_theme::collapsible_card(ui, "forge_sdf_nodes", &format!("🧊 SDF CSG Nodes ({})", self.forge_recipe.sdf_nodes.len()), false, |ui| {
+                                if ui.add(egui::Slider::new(&mut self.forge_recipe.sdf_resolution, 16..=80).text("Resolution")).changed() {
+                                    self.forge_dirty = true;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    let sidx = self.forge_recipe.sdf_nodes.len() + 1;
+                                    let mut add_sdf: Option<crate::sdf::SdfNodeDef> = None;
+                                    if ui.small_button("+ Sphere").clicked() {
+                                        add_sdf = Some(crate::sdf::SdfNodeDef::sphere(&format!("sdf_sph_{}", sidx), 0.5, [0.4, 0.8, 0.9, 1.0]));
+                                    }
+                                    if ui.small_button("+ Box").clicked() {
+                                        add_sdf = Some(crate::sdf::SdfNodeDef::box_shape(&format!("sdf_box_{}", sidx), [0.4, 0.4, 0.4], [0.8, 0.5, 0.3, 1.0]));
+                                    }
+                                    if ui.small_button("+ Cyl").clicked() {
+                                        add_sdf = Some(crate::sdf::SdfNodeDef {
+                                            name: format!("sdf_cyl_{}", sidx),
+                                            primitive: crate::sdf::SdfPrimitive::Cylinder { radius: 0.35, half_height: 0.5 },
+                                            op: crate::sdf::SdfOp::SmoothUnion { k: 0.15 },
+                                            position: [0.0; 3],
+                                            rotation_deg: [0.0; 3],
+                                            color: [0.4, 0.85, 0.5, 1.0],
+                                        });
+                                    }
+                                    if ui.small_button("+ Torus").clicked() {
+                                        add_sdf = Some(crate::sdf::SdfNodeDef {
+                                            name: format!("sdf_tor_{}", sidx),
+                                            primitive: crate::sdf::SdfPrimitive::Torus { major_radius: 0.45, minor_radius: 0.15 },
+                                            op: crate::sdf::SdfOp::Union,
+                                            position: [0.0; 3],
+                                            rotation_deg: [0.0; 3],
+                                            color: [0.85, 0.4, 0.8, 1.0],
+                                        });
+                                    }
+                                    if let Some(node) = add_sdf {
+                                        self.push_forge_undo();
+                                        self.forge_recipe.sdf_nodes.push(node);
+                                        self.forge_selected_sdf = Some(self.forge_recipe.sdf_nodes.len() - 1);
+                                        self.forge_selected_part = None;
+                                        self.forge_dirty = true;
+                                    }
+                                });
+                                let mut sdf_del = None;
+                                for (si, node) in self.forge_recipe.sdf_nodes.iter().enumerate() {
+                                    let is_sel = self.forge_selected_sdf == Some(si);
+                                    ui.horizontal(|ui| {
+                                        if ui.selectable_label(is_sel, &node.name).clicked() {
+                                            self.forge_selected_sdf = Some(si);
+                                            self.forge_selected_part = None;
+                                        }
+                                        if ui.small_button("✖").clicked() {
+                                            sdf_del = Some(si);
+                                        }
+                                    });
+                                }
+                                if let Some(d) = sdf_del {
+                                    self.push_forge_undo();
+                                    self.forge_recipe.sdf_nodes.remove(d);
+                                    self.forge_selected_sdf = None;
+                                    self.forge_dirty = true;
+                                }
+                            });
                             return;
                         }
 
@@ -7544,7 +10327,54 @@ impl EngineState {
                                     render_node(ui, *entity, id, mesh_type, *has_physics, *has_light, *has_script, &mut self.selected_entity, &children_map, 0);
                                 }
                             }
+                            ui.separator();
+                            ui.collapsing("📦 Asset Browser (models/)", |ui| {
+                                if let Ok(entries) = std::fs::read_dir("assets/models") {
+                                    let mut glbs: Vec<String> = entries
+                                        .flatten()
+                                        .filter_map(|e| {
+                                            let p = e.path();
+                                            if p.extension().and_then(|s| s.to_str()) == Some("glb") {
+                                                Some(p.to_string_lossy().replace('\\', "/"))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .collect();
+                                    glbs.sort();
+                                    for glb in glbs.into_iter().take(24) {
+                                        let label = std::path::Path::new(&glb).file_name().and_then(|n| n.to_str()).unwrap_or(&glb);
+                                        if ui.small_button(format!("+ {}", label)).clicked() {
+                                            self.push_history();
+                                            self.entity_counter += 1;
+                                            let eid = format!("prop_{}", self.entity_counter);
+                                            self.gpu.ensure_mesh(&glb);
+                                            let mut t = Transform::default();
+                                            t.position = self.camera.target;
+                                            let new_e = self.world.spawn((
+                                                EntityMeta { id: eid.clone(), name: label.to_string(), parent: None },
+                                                t,
+                                                MeshRender {
+                                                    mesh_type: glb.clone(),
+                                                    color: [1.0, 1.0, 1.0, 1.0],
+                                                    emissive: 0.0,
+                                                    wireframe: Some(false),
+                                                    texture: None,
+                                                    blend_mode: None,
+                                                    uv_scroll: None,
+                                                    uv_scale: None,
+                                                    fresnel_color: None,
+                                                    fresnel_power: None,
+                                                },
+                                            ));
+                                            self.selected_entity = Some(new_e);
+                                            self.add_toast(format!("Spawned {}", label), egui::Color32::from_rgb(34, 197, 94));
+                                        }
+                                    }
+                                }
+                            });
                         });
+
                     });
 
                 // 3. RIGHT PANEL: INSPECTOR
@@ -7553,184 +10383,389 @@ impl EngineState {
                     .default_size(290.0)
                     .show(ui, |ui| {
                         if self.workspace == EditorWorkspace::Modeler {
-                            ui.heading("⚒ Part Inspector");
+                            ui.heading("⚒ Forge Inspector");
                             ui.separator();
 
-                            if let Some(idx) = self.forge_selected_part {
-                                if idx < self.forge_recipe.parts.len() {
-                                    let part = &mut self.forge_recipe.parts[idx];
-                                    ui_theme::collapsible_card(ui, "forge_part_basic", "Basic Properties", true, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label("Name:");
-                                            ui.text_edit_singleline(&mut part.name);
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.label("Type:");
-                                            ui.label(egui::RichText::new(&part.primitive).strong());
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.checkbox(&mut part.mirror_x, "Mirror X");
-                                            ui.checkbox(&mut part.mirror_z, "Mirror Z");
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.label("Color:");
-                                            let mut c = egui::Color32::from_rgba_unmultiplied(
-                                                (part.color[0] * 255.0) as u8,
-                                                (part.color[1] * 255.0) as u8,
-                                                (part.color[2] * 255.0) as u8,
-                                                (part.color[3] * 255.0) as u8,
-                                            );
-                                            if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
-                                                part.color = [
-                                                    c.r() as f32 / 255.0,
-                                                    c.g() as f32 / 255.0,
-                                                    c.b() as f32 / 255.0,
-                                                    c.a() as f32 / 255.0,
-                                                ];
-                                            }
-                                        });
-                                    });
-
-                                    ui.add_space(4.0);
-                                    ui_theme::collapsible_card(ui, "forge_part_transform", "Transform", true, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label("Pos:");
-                                            ui.add(egui::DragValue::new(&mut part.position[0]).speed(0.05).prefix("X:"));
-                                            ui.add(egui::DragValue::new(&mut part.position[1]).speed(0.05).prefix("Y:"));
-                                            ui.add(egui::DragValue::new(&mut part.position[2]).speed(0.05).prefix("Z:"));
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.label("Rot:");
-                                            ui.add(egui::DragValue::new(&mut part.rotation_deg[0]).speed(1.0).prefix("X:").suffix("°"));
-                                            ui.add(egui::DragValue::new(&mut part.rotation_deg[1]).speed(1.0).prefix("Y:").suffix("°"));
-                                            ui.add(egui::DragValue::new(&mut part.rotation_deg[2]).speed(1.0).prefix("Z:").suffix("°"));
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.label("Scale:");
-                                            ui.add(egui::DragValue::new(&mut part.scale[0]).speed(0.05).prefix("X:"));
-                                            ui.add(egui::DragValue::new(&mut part.scale[1]).speed(0.05).prefix("Y:"));
-                                            ui.add(egui::DragValue::new(&mut part.scale[2]).speed(0.05).prefix("Z:"));
-                                        });
-                                    });
-
-                                    ui.add_space(4.0);
-                                    ui_theme::collapsible_card(ui, "forge_part_modifiers", "Modifiers", true, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui.button("+ Taper").clicked() {
-                                                part.modifiers.push(crate::modeler::ModifierDef::Taper { factor: 0.5, axis: "y".to_string() });
-                                            }
-                                            if ui.button("+ Twist").clicked() {
-                                                part.modifiers.push(crate::modeler::ModifierDef::Twist { angle_deg: 90.0, axis: "y".to_string() });
-                                            }
-                                            if ui.button("+ Bend").clicked() {
-                                                part.modifiers.push(crate::modeler::ModifierDef::Bend { angle_deg: 45.0, axis: "x".to_string() });
-                                            }
-                                            if ui.button("+ Noise").clicked() {
-                                                part.modifiers.push(crate::modeler::ModifierDef::NoiseDisplace { frequency: 2.0, amplitude: 0.1, seed: 42 });
-                                            }
-                                            if ui.button("+ Flat").clicked() {
-                                                part.modifiers.push(crate::modeler::ModifierDef::FlatShading);
-                                            }
-                                        });
-                                        let mut mod_del = None;
-                                        for (mi, m) in part.modifiers.iter_mut().enumerate() {
+                            let mut changed = false;
+                            egui::ScrollArea::vertical().id_salt("forge_inspector_scroll").show(ui, |ui| {
+                                if let Some(idx) = self.forge_selected_part {
+                                    if idx < self.forge_recipe.parts.len() {
+                                        let part = &mut self.forge_recipe.parts[idx];
+                                        ui_theme::collapsible_card(ui, "forge_part_basic", "Basic Properties", true, |ui| {
                                             ui.horizontal(|ui| {
-                                                match m {
-                                                    crate::modeler::ModifierDef::Taper { factor, axis: _ } => {
-                                                        ui.label("Taper");
-                                                        ui.add(egui::DragValue::new(factor).speed(0.05).prefix("f:"));
-                                                    }
-                                                    crate::modeler::ModifierDef::Twist { angle_deg, axis: _ } => {
-                                                        ui.label("Twist");
-                                                        ui.add(egui::DragValue::new(angle_deg).speed(1.0).suffix("°"));
-                                                    }
-                                                    crate::modeler::ModifierDef::Bend { angle_deg, axis: _ } => {
-                                                        ui.label("Bend");
-                                                        ui.add(egui::DragValue::new(angle_deg).speed(1.0).suffix("°"));
-                                                    }
-                                                    crate::modeler::ModifierDef::NoiseDisplace { frequency, amplitude, seed: _ } => {
-                                                        ui.label("Noise");
-                                                        ui.add(egui::DragValue::new(amplitude).speed(0.01).prefix("amp:"));
-                                                        ui.add(egui::DragValue::new(frequency).speed(0.1).prefix("freq:"));
-                                                    }
-                                                    crate::modeler::ModifierDef::FlatShading => {
-                                                        ui.label("Flat Shading");
-                                                    }
+                                                ui.label("Name:");
+                                                ui.text_edit_singleline(&mut part.name);
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Type:");
+                                                egui::ComboBox::from_id_salt("forge_part_prim_type")
+                                                    .selected_text(&part.primitive)
+                                                    .show_ui(ui, |ui| {
+                                                        for pt in ["box", "sphere", "cylinder", "cone", "torus", "capsule", "prism", "lathe", "sweep_tube", "loft"] {
+                                                            if ui.selectable_label(part.primitive == pt, pt).clicked() {
+                                                                part.primitive = pt.to_string();
+                                                                changed = true;
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                            ui.horizontal(|ui| {
+                                                changed |= ui.checkbox(&mut part.mirror_x, "Mirror X").changed();
+                                                changed |= ui.checkbox(&mut part.mirror_z, "Mirror Z").changed();
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Color:");
+                                                let mut c = egui::Color32::from_rgba_unmultiplied(
+                                                    (part.color[0] * 255.0) as u8,
+                                                    (part.color[1] * 255.0) as u8,
+                                                    (part.color[2] * 255.0) as u8,
+                                                    (part.color[3] * 255.0) as u8,
+                                                );
+                                                if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
+                                                    part.color = [
+                                                        c.r() as f32 / 255.0,
+                                                        c.g() as f32 / 255.0,
+                                                        c.b() as f32 / 255.0,
+                                                        c.a() as f32 / 255.0,
+                                                    ];
+                                                    changed = true;
                                                 }
-                                                if ui.small_button("✖").clicked() {
-                                                    mod_del = Some(mi);
+                                            });
+                                        });
+
+                                        ui.add_space(4.0);
+                                        ui_theme::collapsible_card(ui, "forge_part_transform", "Transform", true, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Pos:");
+                                                changed |= ui.add(egui::DragValue::new(&mut part.position[0]).speed(0.05).prefix("X:")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut part.position[1]).speed(0.05).prefix("Y:")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut part.position[2]).speed(0.05).prefix("Z:")).changed();
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Rot:");
+                                                changed |= ui.add(egui::DragValue::new(&mut part.rotation_deg[0]).speed(1.0).prefix("X:").suffix("°")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut part.rotation_deg[1]).speed(1.0).prefix("Y:").suffix("°")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut part.rotation_deg[2]).speed(1.0).prefix("Z:").suffix("°")).changed();
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Scale:");
+                                                changed |= ui.add(egui::DragValue::new(&mut part.scale[0]).speed(0.05).prefix("X:")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut part.scale[1]).speed(0.05).prefix("Y:")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut part.scale[2]).speed(0.05).prefix("Z:")).changed();
+                                            });
+                                            if ui.small_button("Reset Transform").clicked() {
+                                                part.position = [0.0; 3];
+                                                part.rotation_deg = [0.0; 3];
+                                                part.scale = [1.0; 3];
+                                                changed = true;
+                                            }
+                                        });
+
+                                        ui.add_space(4.0);
+                                        ui_theme::collapsible_card(ui, "forge_part_pbr_mat", "🎨 Part PBR Material", false, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                let mut apply_preset = |r: f32, m: f32, col: Option<[f32; 4]>| {
+                                                    let mat = part.material.get_or_insert_with(Default::default);
+                                                    mat.roughness = r;
+                                                    mat.metallic = m;
+                                                    if let Some(c) = col {
+                                                        part.color = c;
+                                                        mat.base_color = c;
+                                                    }
+                                                    changed = true;
+                                                };
+                                                if ui.small_button("Skin").clicked() { apply_preset(0.48, 0.0, Some([0.92, 0.72, 0.60, 1.0])); }
+                                                if ui.small_button("Lips").clicked() { apply_preset(0.22, 0.0, Some([0.85, 0.45, 0.43, 1.0])); }
+                                                if ui.small_button("Eye").clicked() { apply_preset(0.04, 0.0, None); }
+                                                if ui.small_button("Hair").clicked() { apply_preset(0.34, 0.05, Some([0.18, 0.11, 0.08, 1.0])); }
+                                                if ui.small_button("Metal").clicked() { apply_preset(0.25, 0.90, None); }
+                                                if ui.small_button("Clay").clicked() { apply_preset(0.75, 0.0, None); }
+                                            });
+                                            let mat = part.material.get_or_insert_with(Default::default);
+                                            changed |= ui.add(egui::Slider::new(&mut mat.roughness, 0.02..=1.0).text("Roughness")).changed();
+                                            changed |= ui.add(egui::Slider::new(&mut mat.metallic, 0.0..=1.0).text("Metallic")).changed();
+                                            ui.horizontal(|ui| {
+                                                ui.label("Emissive:");
+                                                changed |= ui.add(egui::DragValue::new(&mut mat.emissive[0]).speed(0.05).range(0.0..=10.0).prefix("R:")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut mat.emissive[1]).speed(0.05).range(0.0..=10.0).prefix("G:")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut mat.emissive[2]).speed(0.05).range(0.0..=10.0).prefix("B:")).changed();
+                                            });
+                                        });
+
+                                        if part.primitive == "sweep_tube" {
+                                            ui.add_space(4.0);
+                                            ui_theme::collapsible_card(ui, "forge_part_sweep", "Sweep Tube 3D Curve", true, |ui| {
+                                                let pts = part.points_3d.get_or_insert_with(|| vec![[0.0, 0.0, 0.0], [0.0, 0.5, 0.2], [0.0, 1.0, 0.0]]);
+                                                let rads = part.radii.get_or_insert_with(|| vec![0.1; pts.len()]);
+                                                while rads.len() < pts.len() {
+                                                    rads.push(*rads.last().unwrap_or(&0.08));
+                                                }
+                                                let ell = part.ellipse_scale.get_or_insert([1.0, 1.0]);
+                                                ui.horizontal(|ui| {
+                                                    ui.label("Ellipse:");
+                                                    changed |= ui.add(egui::DragValue::new(&mut ell[0]).speed(0.05).range(0.1..=4.0).prefix("W:")).changed();
+                                                    changed |= ui.add(egui::DragValue::new(&mut ell[1]).speed(0.05).range(0.1..=4.0).prefix("H:")).changed();
+                                                });
+                                                let pts_len = pts.len();
+                                                let mut del_pt = None;
+                                                for (pi, pt) in pts.iter_mut().enumerate() {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(format!("#{}", pi));
+                                                        changed |= ui.add(egui::DragValue::new(&mut pt[0]).speed(0.02).prefix("X:")).changed();
+                                                        changed |= ui.add(egui::DragValue::new(&mut pt[1]).speed(0.02).prefix("Y:")).changed();
+                                                        changed |= ui.add(egui::DragValue::new(&mut pt[2]).speed(0.02).prefix("Z:")).changed();
+                                                        changed |= ui.add(egui::DragValue::new(&mut rads[pi]).speed(0.005).range(0.01..=2.0).prefix("R:")).changed();
+                                                        if pts_len > 2 && ui.small_button("✖").clicked() {
+                                                            del_pt = Some(pi);
+                                                        }
+                                                    });
+                                                }
+                                                if let Some(dp) = del_pt {
+                                                    pts.remove(dp);
+                                                    if dp < rads.len() { rads.remove(dp); }
+                                                    changed = true;
+                                                }
+                                                if ui.small_button("+ Point").clicked() {
+                                                    let last = pts.last().copied().unwrap_or([0.0, 0.5, 0.0]);
+                                                    let last_r = rads.last().copied().unwrap_or(0.08);
+                                                    pts.push([last[0], last[1] + 0.25, last[2]]);
+                                                    rads.push(last_r);
+                                                    changed = true;
                                                 }
                                             });
                                         }
-                                        if let Some(m_idx) = mod_del {
-                                            part.modifiers.remove(m_idx);
+
+                                        if part.primitive == "lathe" {
+                                            ui.add_space(4.0);
+                                            ui_theme::collapsible_card(ui, "forge_part_lathe", "Lathe 2D Profile", true, |ui| {
+                                                let pts = part.points.get_or_insert_with(|| vec![[0.0, 0.0], [0.35, 0.2], [0.45, 0.6], [0.2, 1.0], [0.0, 1.0]]);
+                                                let pts_len = pts.len();
+                                                let mut del_pt = None;
+                                                for (pi, pt) in pts.iter_mut().enumerate() {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(format!("#{}", pi));
+                                                        changed |= ui.add(egui::DragValue::new(&mut pt[0]).speed(0.02).range(0.0..=5.0).prefix("R:")).changed();
+                                                        changed |= ui.add(egui::DragValue::new(&mut pt[1]).speed(0.02).prefix("Y:")).changed();
+                                                        if pts_len > 2 && ui.small_button("✖").clicked() {
+                                                            del_pt = Some(pi);
+                                                        }
+                                                    });
+                                                }
+                                                if let Some(dp) = del_pt {
+                                                    pts.remove(dp);
+                                                    changed = true;
+                                                }
+                                                if ui.small_button("+ Point").clicked() {
+                                                    let last = pts.last().copied().unwrap_or([0.2, 0.5]);
+                                                    pts.push([last[0], last[1] + 0.25]);
+                                                    changed = true;
+                                                }
+                                            });
+                                        }
+
+                                        ui.add_space(4.0);
+                                        ui_theme::collapsible_card(ui, "forge_part_modifiers", &format!("Part Modifiers ({})", part.modifiers.len()), true, |ui| {
+                                            changed |= Self::draw_modifier_stack_ui(ui, "part_mods", &mut part.modifiers, false);
+                                        });
+                                    }
+                                } else if let Some(sidx) = self.forge_selected_sdf {
+                                    if sidx < self.forge_recipe.sdf_nodes.len() {
+                                        let node = &mut self.forge_recipe.sdf_nodes[sidx];
+                                        ui_theme::collapsible_card(ui, "forge_sdf_insp", "SDF CSG Node", true, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("Name:");
+                                                ui.text_edit_singleline(&mut node.name);
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("CSG Op:");
+                                                let op_label = match &node.op {
+                                                    crate::sdf::SdfOp::Union => "Union",
+                                                    crate::sdf::SdfOp::Subtract => "Subtract",
+                                                    crate::sdf::SdfOp::Intersect => "Intersect",
+                                                    crate::sdf::SdfOp::SmoothUnion { .. } => "SmoothUnion",
+                                                    crate::sdf::SdfOp::SmoothSubtract { .. } => "SmoothSubtract",
+                                                };
+                                                egui::ComboBox::from_id_salt("sdf_op_combo")
+                                                    .selected_text(op_label)
+                                                    .show_ui(ui, |ui| {
+                                                        if ui.selectable_label(matches!(node.op, crate::sdf::SdfOp::Union), "Union").clicked() {
+                                                            node.op = crate::sdf::SdfOp::Union;
+                                                            changed = true;
+                                                        }
+                                                        if ui.selectable_label(matches!(node.op, crate::sdf::SdfOp::SmoothUnion { .. }), "SmoothUnion").clicked() {
+                                                            node.op = crate::sdf::SdfOp::SmoothUnion { k: 0.2 };
+                                                            changed = true;
+                                                        }
+                                                        if ui.selectable_label(matches!(node.op, crate::sdf::SdfOp::Subtract), "Subtract").clicked() {
+                                                            node.op = crate::sdf::SdfOp::Subtract;
+                                                            changed = true;
+                                                        }
+                                                        if ui.selectable_label(matches!(node.op, crate::sdf::SdfOp::SmoothSubtract { .. }), "SmoothSubtract").clicked() {
+                                                            node.op = crate::sdf::SdfOp::SmoothSubtract { k: 0.2 };
+                                                            changed = true;
+                                                        }
+                                                        if ui.selectable_label(matches!(node.op, crate::sdf::SdfOp::Intersect), "Intersect").clicked() {
+                                                            node.op = crate::sdf::SdfOp::Intersect;
+                                                            changed = true;
+                                                        }
+                                                    });
+                                            });
+                                            match &mut node.op {
+                                                crate::sdf::SdfOp::SmoothUnion { k } | crate::sdf::SdfOp::SmoothSubtract { k } => {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Blend k:");
+                                                        changed |= ui.add(egui::DragValue::new(k).speed(0.01).range(0.01..=1.5)).changed();
+                                                    });
+                                                }
+                                                _ => {}
+                                            }
+                                            match &mut node.primitive {
+                                                crate::sdf::SdfPrimitive::Sphere { radius } => {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Radius:");
+                                                        changed |= ui.add(egui::DragValue::new(radius).speed(0.02).range(0.05..=5.0)).changed();
+                                                    });
+                                                }
+                                                crate::sdf::SdfPrimitive::Box { half_extents } => {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Half Size:");
+                                                        changed |= ui.add(egui::DragValue::new(&mut half_extents[0]).speed(0.02).prefix("X:")).changed();
+                                                        changed |= ui.add(egui::DragValue::new(&mut half_extents[1]).speed(0.02).prefix("Y:")).changed();
+                                                        changed |= ui.add(egui::DragValue::new(&mut half_extents[2]).speed(0.02).prefix("Z:")).changed();
+                                                    });
+                                                }
+                                                crate::sdf::SdfPrimitive::Cylinder { radius, half_height } => {
+                                                    ui.horizontal(|ui| {
+                                                        changed |= ui.add(egui::DragValue::new(radius).speed(0.02).prefix("R:")).changed();
+                                                        changed |= ui.add(egui::DragValue::new(half_height).speed(0.02).prefix("H:")).changed();
+                                                    });
+                                                }
+                                                crate::sdf::SdfPrimitive::Torus { major_radius, minor_radius } => {
+                                                    ui.horizontal(|ui| {
+                                                        changed |= ui.add(egui::DragValue::new(major_radius).speed(0.02).prefix("Maj:")).changed();
+                                                        changed |= ui.add(egui::DragValue::new(minor_radius).speed(0.02).prefix("Min:")).changed();
+                                                    });
+                                                }
+                                                crate::sdf::SdfPrimitive::Capsule { radius, .. } => {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label("Radius:");
+                                                        changed |= ui.add(egui::DragValue::new(radius).speed(0.02).range(0.02..=2.0)).changed();
+                                                    });
+                                                }
+                                            }
+                                            ui.horizontal(|ui| {
+                                                ui.label("Pos:");
+                                                changed |= ui.add(egui::DragValue::new(&mut node.position[0]).speed(0.05).prefix("X:")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut node.position[1]).speed(0.05).prefix("Y:")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut node.position[2]).speed(0.05).prefix("Z:")).changed();
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Rot:");
+                                                changed |= ui.add(egui::DragValue::new(&mut node.rotation_deg[0]).speed(1.0).prefix("X:").suffix("°")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut node.rotation_deg[1]).speed(1.0).prefix("Y:").suffix("°")).changed();
+                                                changed |= ui.add(egui::DragValue::new(&mut node.rotation_deg[2]).speed(1.0).prefix("Z:").suffix("°")).changed();
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.label("Color:");
+                                                let mut c = egui::Color32::from_rgba_unmultiplied(
+                                                    (node.color[0] * 255.0) as u8,
+                                                    (node.color[1] * 255.0) as u8,
+                                                    (node.color[2] * 255.0) as u8,
+                                                    (node.color[3] * 255.0) as u8,
+                                                );
+                                                if egui::color_picker::color_edit_button_srgba(ui, &mut c, egui::color_picker::Alpha::Opaque).changed() {
+                                                    node.color = [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, c.a() as f32 / 255.0];
+                                                    changed = true;
+                                                }
+                                            });
+                                        });
+                                    }
+                                } else {
+                                    ui.label("Select a Part or SDF Node from the left panel to inspect.");
+                                }
+
+                                ui.add_space(10.0);
+                                ui_theme::collapsible_card(ui, "forge_global_bake", &format!("Global Modifiers ({}) & Export", self.forge_recipe.global_modifiers.len()), true, |ui| {
+                                    changed |= ui.checkbox(&mut self.forge_recipe.normalize_pivot, "Normalize Bottom Pivot").changed();
+                                    changed |= Self::draw_modifier_stack_ui(ui, "global_mods", &mut self.forge_recipe.global_modifiers, true);
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("🎨 Gen PBR 512px").clicked() {
+                                            let name = format!("{}_pbr", self.forge_recipe.name.to_lowercase());
+                                            if let Ok(res) = crate::pbr_gen::generate_pbr_texture_maps(&name, "brushed_metal", [0.55, 0.6, 0.65], 42) {
+                                                self.logs.push(format!("Generated PBR maps: {}", res.albedo_path));
+                                                self.add_toast("PBR 512px maps generated", egui::Color32::from_rgb(34, 197, 94));
+                                            }
+                                        }
+                                        if ui.small_button("🎵 Gen 3 Music Stems").clicked() {
+                                            let name = format!("{}_theme", self.forge_recipe.name.to_lowercase());
+                                            if let Ok(res) = crate::music_gen::generate_music_track_stems(&name, "cyber_surveillance", 118.0, 4, 42) {
+                                                self.logs.push(format!("Generated 3 stems: {}", res.ambient_path));
+                                                self.add_toast("3 dynamic stems generated", egui::Color32::from_rgb(56, 189, 248));
+                                            }
                                         }
                                     });
-                                }
-                            } else {
-                                ui.label("Select a part from the left list to inspect.");
-                            }
 
-                            ui.add_space(10.0);
-                            ui_theme::collapsible_card(ui, "forge_global_bake", "Bake & Export", true, |ui| {
-                                ui.checkbox(&mut self.forge_recipe.normalize_pivot, "Normalize Bottom Pivot");
-
-                                ui.add_space(6.0);
-                                if ui.button("💾 Bake to .GLB").clicked() {
-                                    let mesh = self.forge_recipe.build_mesh();
-                                    let out_path = format!("assets/models/{}.glb", self.forge_recipe.name);
-                                    match crate::glb_exporter::export_glb_to_file(&mesh, &self.forge_recipe.name, &out_path) {
-                                        Ok(()) => {
-                                            self.gpu.ensure_mesh(&out_path);
-                                            self.logs.push(format!("Saved model to '{}'", out_path));
-                                            self.add_toast(format!("Baked to '{}'", out_path), egui::Color32::from_rgb(34, 197, 94));
-                                        }
-                                        Err(e) => {
-                                            self.logs.push(format!("Failed to bake model: {}", e));
-                                            self.add_toast("Bake failed", egui::Color32::from_rgb(239, 68, 68));
+                                    ui.add_space(6.0);
+                                    if ui.button("💾 Bake to .GLB").clicked() {
+                                        let mesh = self.forge_recipe.build_mesh();
+                                        let out_path = format!("assets/models/{}.glb", self.forge_recipe.name);
+                                        match crate::glb_exporter::export_glb_to_file(&mesh, &self.forge_recipe.name, &out_path) {
+                                            Ok(()) => {
+                                                self.gpu.ensure_mesh(&out_path);
+                                                self.logs.push(format!("Saved model to '{}'", out_path));
+                                                self.add_toast(format!("Baked to '{}'", out_path), egui::Color32::from_rgb(34, 197, 94));
+                                            }
+                                            Err(e) => {
+                                                self.logs.push(format!("Failed to bake model: {}", e));
+                                                self.add_toast("Bake failed", egui::Color32::from_rgb(239, 68, 68));
+                                            }
                                         }
                                     }
-                                }
 
-                                if ui.button("🚀 Bake & Insert in Scene").clicked() {
-                                    let mesh = self.forge_recipe.build_mesh();
-                                    let out_path = format!("assets/models/{}.glb", self.forge_recipe.name);
-                                    match crate::glb_exporter::export_glb_to_file(&mesh, &self.forge_recipe.name, &out_path) {
-                                        Ok(()) => {
-                                            self.gpu.ensure_mesh(&out_path);
-                                            let ent_id = format!("{}_spawned", self.forge_recipe.name);
-                                            let mut ent_builder = hecs::EntityBuilder::new();
-                                            ent_builder.add(EntityMeta { id: ent_id.clone(), name: self.forge_recipe.name.clone(), parent: None });
-                                            ent_builder.add(Transform {
-                                                position: Vec3::new(0.0, 1.0, 0.0),
-                                                rotation: Vec3::ZERO,
-                                                scale: Vec3::ONE,
-                                            });
-                                            ent_builder.add(MeshRender {
-                                                mesh_type: out_path.clone(),
-                                                color: [1.0, 1.0, 1.0, 1.0],
-                                                emissive: 0.0,
-                                                wireframe: Some(false),
-                                                texture: None,
-                                                blend_mode: Some("opaque".to_string()),
-                                                fresnel_color: None,
-                                                fresnel_power: None,
-                                                uv_scroll: None,
-                                            uv_scale: None,
-                                            });
-                                            let spawned = self.world.spawn(ent_builder.build());
-                                            self.selected_entity = Some(spawned);
-                                            self.workspace = EditorWorkspace::Scene;
-                                            self.logs.push(format!("Baked and inserted '{}' into active scene", out_path));
-                                            self.add_toast(format!("Inserted '{}' into scene", ent_id), egui::Color32::from_rgb(56, 189, 248));
-                                        }
-                                        Err(e) => {
-                                            self.logs.push(format!("Failed to bake and insert model: {}", e));
-                                            self.add_toast("Bake failed", egui::Color32::from_rgb(239, 68, 68));
+                                    if ui.button("🚀 Bake & Insert in Scene").clicked() {
+                                        let mesh = self.forge_recipe.build_mesh();
+                                        let out_path = format!("assets/models/{}.glb", self.forge_recipe.name);
+                                        match crate::glb_exporter::export_glb_to_file(&mesh, &self.forge_recipe.name, &out_path) {
+                                            Ok(()) => {
+                                                self.gpu.ensure_mesh(&out_path);
+                                                let ent_id = format!("{}_spawned", self.forge_recipe.name);
+                                                let mut ent_builder = hecs::EntityBuilder::new();
+                                                ent_builder.add(EntityMeta { id: ent_id.clone(), name: self.forge_recipe.name.clone(), parent: None });
+                                                ent_builder.add(Transform {
+                                                    position: Vec3::new(0.0, 1.0, 0.0),
+                                                    rotation: Vec3::ZERO,
+                                                    scale: Vec3::ONE,
+                                                });
+                                                ent_builder.add(MeshRender {
+                                                    mesh_type: out_path.clone(),
+                                                    color: [1.0, 1.0, 1.0, 1.0],
+                                                    emissive: 0.0,
+                                                    wireframe: Some(false),
+                                                    texture: None,
+                                                    blend_mode: Some("opaque".to_string()),
+                                                    fresnel_color: None,
+                                                    fresnel_power: None,
+                                                    uv_scroll: None,
+                                                    uv_scale: None,
+                                                });
+                                                let spawned = self.world.spawn(ent_builder.build());
+                                                self.selected_entity = Some(spawned);
+                                                self.workspace = EditorWorkspace::Scene;
+                                                self.logs.push(format!("Baked and inserted '{}' into active scene", out_path));
+                                                self.add_toast(format!("Inserted '{}' into scene", ent_id), egui::Color32::from_rgb(56, 189, 248));
+                                            }
+                                            Err(e) => {
+                                                self.logs.push(format!("Failed to bake and insert model: {}", e));
+                                                self.add_toast("Bake failed", egui::Color32::from_rgb(239, 68, 68));
+                                            }
                                         }
                                     }
-                                }
+                                });
                             });
+                            if changed {
+                                self.forge_dirty = true;
+                            }
                             return;
                         }
 
@@ -8035,6 +11070,7 @@ impl EngineState {
                                             ui.add(egui::Slider::new(&mut pbr.roughness, 0.04..=1.0).text("Roughness"));
                                             ui.add(egui::Slider::new(&mut pbr.normal_scale, 0.0..=3.0).text("Normal Scale"));
                                             ui.add(egui::Slider::new(&mut pbr.emissive_intensity, 0.0..=10.0).text("Emissive Int."));
+                                            ui.add(egui::Slider::new(&mut pbr.subsurface_wrap, 0.0..=0.95).text("SSS Wrap"));
                                             let mut nm = pbr.normal_map.clone().unwrap_or_default();
                                             ui.horizontal(|ui| {
                                                 ui.label("Normal Map:");
@@ -8459,6 +11495,210 @@ impl EngineState {
                             ui.add(egui::Slider::new(&mut self.environment_settings.fog_density, 0.0..=0.1).text("Fog Density"));
                             if let Ok(mut lock) = self.lua_ctx.environment_settings.write() {
                                 *lock = self.environment_settings.clone();
+                            }
+                        });
+
+                        ui_theme::collapsible_card(ui, "insp_lipsync", "Mic Lipsync", false, |ui| {
+                            if self.lipsync.is_none() {
+                                if ui.button("Iniciar Micrófono").clicked() {
+                                    self.lipsync_devices =
+                                        crate::vrm::lipsync::MicrophoneLipsync::list_input_devices();
+                                    let target = self
+                                        .lipsync_devices
+                                        .get(self.lipsync_selected_device)
+                                        .map(|s| s.as_str());
+                                    match crate::vrm::lipsync::MicrophoneLipsync::start_by_name(target) {
+                                        Ok(ls) => {
+                                            self.lipsync = Some(ls);
+                                            self.lipsync_error = None;
+                                        }
+                                        Err(e) => {
+                                            self.lipsync_error = Some(e);
+                                        }
+                                    }
+                                }
+                                if let Some(err) = &self.lipsync_error {
+                                    ui.colored_label(egui::Color32::from_rgb(255, 110, 110), err);
+                                }
+                            }
+
+                            if let Some(ls) = &mut self.lipsync {
+                                ui.checkbox(&mut ls.config.enabled, "Activar Lipsync");
+                                ui.add(
+                                    egui::Slider::new(&mut ls.config.gain, 0.5..=6.0)
+                                        .text("Gain"),
+                                );
+                                ui.add(
+                                    egui::Slider::new(&mut ls.config.noise_gate, 0.0..=0.2)
+                                        .text("Noise Gate"),
+                                );
+
+                                // RMS level bar with vertical noise_gate marker
+                                let rms = ls.analyzer.last_rms();
+                                let gate = ls.config.noise_gate;
+                                let max_vis = 0.25_f32;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width().max(80.0), 14.0),
+                                    egui::Sense::hover(),
+                                );
+                                let painter = ui.painter();
+                                painter.rect_filled(rect, 3.0, egui::Color32::from_rgb(30, 34, 44));
+                                let rms_frac = (rms / max_vis).clamp(0.0, 1.0);
+                                if rms_frac > 0.0 {
+                                    let fill_rect = egui::Rect::from_min_size(
+                                        rect.min,
+                                        egui::vec2(rect.width() * rms_frac, rect.height()),
+                                    );
+                                    let bar_col = if rms >= gate {
+                                        egui::Color32::from_rgb(72, 210, 130)
+                                    } else {
+                                        egui::Color32::from_rgb(100, 130, 180)
+                                    };
+                                    painter.rect_filled(fill_rect, 3.0, bar_col);
+                                }
+                                let gate_x = rect.left() + rect.width() * (gate / max_vis).clamp(0.0, 1.0);
+                                painter.line_segment(
+                                    [egui::pos2(gate_x, rect.top()), egui::pos2(gate_x, rect.bottom())],
+                                    egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 180, 60)),
+                                );
+                                ui.label(format!("Mic: {} (RMS {:.3})", ls.device_name, rms));
+
+                                if self.lipsync_devices.len() > 1 {
+                                    let mut new_idx = self.lipsync_selected_device;
+                                    let cur_name = self
+                                        .lipsync_devices
+                                        .get(new_idx)
+                                        .cloned()
+                                        .unwrap_or_else(|| "Default".to_string());
+                                    egui::ComboBox::from_label("Dispositivo")
+                                        .selected_text(cur_name)
+                                        .show_ui(ui, |ui| {
+                                            for (i, dev) in self.lipsync_devices.iter().enumerate() {
+                                                ui.selectable_value(&mut new_idx, i, dev);
+                                            }
+                                        });
+                                    if new_idx != self.lipsync_selected_device {
+                                        self.lipsync_selected_device = new_idx;
+                                        let target = self
+                                            .lipsync_devices
+                                            .get(new_idx)
+                                            .map(|s| s.as_str());
+                                        match crate::vrm::lipsync::MicrophoneLipsync::start_by_name(target) {
+                                            Ok(mut new_ls) => {
+                                                new_ls.config = ls.config.clone();
+                                                *ls = new_ls;
+                                                self.lipsync_error = None;
+                                            }
+                                            Err(e) => {
+                                                self.lipsync_error = Some(e);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+
+                        ui_theme::collapsible_card(ui, "insp_vmc", "VMC Tracking (UDP)", false, |ui| {
+                            let mut enabled = self.vmc_config.enabled;
+                            if ui.checkbox(&mut enabled, "Activar receptor").changed() {
+                                self.vmc_config.enabled = enabled;
+                                if enabled {
+                                    if self.vmc_receiver.is_none() {
+                                        match crate::vrm::vmc_receiver::VmcReceiver::start(
+                                            self.vmc_config.clone(),
+                                        ) {
+                                            Ok(rx) => {
+                                                self.vmc_receiver = Some(rx);
+                                                self.vmc_error = None;
+                                            }
+                                            Err(e) => {
+                                                self.vmc_error = Some(e);
+                                            }
+                                        }
+                                    } else if let Some(rx) = &mut self.vmc_receiver {
+                                        rx.config.enabled = true;
+                                    }
+                                } else if let Some(rx) = &mut self.vmc_receiver {
+                                    rx.config.enabled = false;
+                                }
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label("Puerto:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.vmc_port_input)
+                                        .desired_width(64.0),
+                                );
+                                if ui.button("Aplicar").clicked() {
+                                    if let Ok(p) = self.vmc_port_input.trim().parse::<u16>() {
+                                        if p != self.vmc_config.port || self.vmc_receiver.is_none() {
+                                            self.vmc_config.port = p;
+                                            if self.vmc_config.enabled {
+                                                self.vmc_receiver = None;
+                                                match crate::vrm::vmc_receiver::VmcReceiver::start(
+                                                    self.vmc_config.clone(),
+                                                ) {
+                                                    Ok(rx) => {
+                                                        self.vmc_receiver = Some(rx);
+                                                        self.vmc_error = None;
+                                                    }
+                                                    Err(e) => {
+                                                        self.vmc_error = Some(e);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+
+                            if let Some(rx) = &self.vmc_receiver {
+                                if rx.is_connected() {
+                                    let hz = rx.packets_per_sec();
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(72, 220, 130),
+                                        format!("Estado: Conectado ({:.0} Hz)", hz),
+                                    );
+                                } else if self.vmc_config.enabled {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(245, 185, 70),
+                                        "Estado: Esperando paquetes...",
+                                    );
+                                } else {
+                                    ui.label("Estado: Pausado");
+                                }
+                            } else {
+                                ui.label("Estado: Inactivo");
+                            }
+
+                            if let Some(err) = &self.vmc_error {
+                                ui.colored_label(egui::Color32::from_rgb(255, 110, 110), err);
+                            }
+
+                            if ui
+                                .checkbox(
+                                    &mut self.vmc_config.override_mic_lipsync,
+                                    "Priorizar boca VMC sobre micrófono",
+                                )
+                                .changed()
+                            {
+                                if let Some(rx) = &mut self.vmc_receiver {
+                                    rx.config.override_mic_lipsync =
+                                        self.vmc_config.override_mic_lipsync;
+                                }
+                            }
+
+                            if ui
+                                .checkbox(
+                                    &mut self.vmc_config.apply_root_transform,
+                                    "Aplicar posición raíz",
+                                )
+                                .changed()
+                            {
+                                if let Some(rx) = &mut self.vmc_receiver {
+                                    rx.config.apply_root_transform =
+                                        self.vmc_config.apply_root_transform;
+                                }
                             }
                         });
                     });
@@ -8906,8 +12146,84 @@ impl EngineState {
 
                             self.hovered_gizmo_axis = hovered_axis;
 
+                            // Modeler 3D Sculpt Mode Raycast & Brush Strokes
+                            let mut sculpt_consumed = false;
+                            if self.workspace == EditorWorkspace::Modeler && self.forge_sculpt_mode {
+                                if let Some(cursor) = pointer_pos {
+                                    if viewport_rect.contains(cursor) {
+                                        sculpt_consumed = true;
+                                        let (ray_origin, ray_dir) = self.camera.screen_to_ray([cursor.x, cursor.y], screen_size);
+                                        if let Some(pidx) = self.forge_selected_part {
+                                            if pidx < self.forge_recipe.parts.len() {
+                                                // Compute current hit for brush ring & stroke
+                                                let hit_opt = {
+                                                    let part = &self.forge_recipe.parts[pidx];
+                                                    if let Some(cm) = &part.custom_mesh {
+                                                        crate::modeler::raycast_mesh(cm, ray_origin, ray_dir)
+                                                    } else {
+                                                        let tmp = part.build_mesh();
+                                                        crate::modeler::raycast_mesh(&tmp, ray_origin, ray_dir)
+                                                    }
+                                                };
+                                                self.forge_sculpt_hover = hit_opt.map(|(p, n, _)| (p, n));
+
+                                                if is_primary_pressed && hit_opt.is_some() {
+                                                    self.push_forge_undo();
+                                                    let part = &mut self.forge_recipe.parts[pidx];
+                                                    if part.custom_mesh.is_none() {
+                                                        let baked = part.build_mesh();
+                                                        part.custom_mesh = Some(baked);
+                                                        part.modifiers.clear();
+                                                        part.position = [0.0; 3];
+                                                        part.rotation_deg = [0.0; 3];
+                                                        part.scale = [1.0; 3];
+                                                    }
+                                                    self.forge_sculpt_dragging = true;
+                                                }
+
+                                                let prim_down = ui.ctx().input(|i| i.pointer.primary_down());
+                                                if self.forge_sculpt_dragging && prim_down {
+                                                    if let Some((hp, hn, dist)) = hit_opt {
+                                                        let p_delta = ui.ctx().input(|i| i.pointer.delta());
+                                                        let forward = (self.camera.target - self.camera.eye).normalize_or_zero();
+                                                        let right = forward.cross(Vec3::Y).normalize_or_zero();
+                                                        let cam_up = right.cross(forward).normalize_or_zero();
+                                                        let scale = dist * 0.0022;
+                                                        let drag_delta = (right * p_delta.x - cam_up * p_delta.y) * scale;
+                                                        if let Some(cm) = &mut self.forge_recipe.parts[pidx].custom_mesh {
+                                                            crate::modeler::apply_sculpt_brush(
+                                                                cm,
+                                                                hp,
+                                                                hn,
+                                                                drag_delta,
+                                                                self.forge_sculpt_brush,
+                                                                self.forge_sculpt_radius,
+                                                                self.forge_sculpt_strength,
+                                                                self.forge_sculpt_symmetry,
+                                                                self.forge_sculpt_paint_color,
+                                                            );
+                                                            self.forge_dirty = true;
+                                                        }
+                                                    }
+                                                } else if !prim_down {
+                                                    self.forge_sculpt_dragging = false;
+                                                }
+                                            }
+                                        } else {
+                                            self.forge_sculpt_hover = None;
+                                        }
+                                    } else {
+                                        self.forge_sculpt_hover = None;
+                                        self.forge_sculpt_dragging = false;
+                                    }
+                                }
+                            } else {
+                                self.forge_sculpt_hover = None;
+                                self.forge_sculpt_dragging = false;
+                            }
+
                             // Click Priority: Gizmo Axis BEFORE Raycast
-                            if is_primary_pressed {
+                            if is_primary_pressed && !sculpt_consumed {
                                 if let Some(cursor) = pointer_pos {
                                     if viewport_rect.contains(cursor) {
                                         if let (Some(entity), Some(axis)) = (self.selected_entity, hovered_axis) {
@@ -9327,11 +12643,102 @@ impl EngineState {
                                 let visible_elems: Vec<_> = elements.iter().filter(|el| !hidden.contains(el.id())).cloned().collect();
                                 let ptr_over = ui.ctx().input(|i| i.pointer.hover_pos()).map(|p| game_ui::hit_test_ui(&visible_elems, &hidden, viewport_rect, p)).unwrap_or(false);
                                 self.lua_ctx.pointer_over_ui.store(ptr_over, std::sync::atomic::Ordering::SeqCst);
-                                game_ui::render_declarative_ui(ui.ctx(), &painter.with_clip_rect(viewport_rect), viewport_rect, &visible_elems, &self.lua_ctx.pending_button_clicks, &mut self.ui_texture_cache, Some(&self.gpu.rtt_registry));
+                                let rtt_effs = self.lua_ctx.rtt_effects.read().ok();
+                                game_ui::render_declarative_ui_with_effects(ui.ctx(), &painter.with_clip_rect(viewport_rect), viewport_rect, &visible_elems, &self.lua_ctx.pending_button_clicks, &mut self.ui_texture_cache, Some(&self.gpu.rtt_registry), rtt_effs.as_deref());
+                                if let (Ok(grid), Ok(poses)) = (self.lua_ctx.nav_grid.read(), self.lua_ctx.entity_poses.read()) {
+                                    game_ui::render_minimap_overlays(&painter.with_clip_rect(viewport_rect), viewport_rect, &visible_elems, &grid, &poses);
+                                }
                             }
                         }
 
                         // 5c. World Labels & Floating Texts (from Lua)
+                        if ui.ctx().input(|i| i.key_pressed(egui::Key::F4)) {
+                            let cur = self.lua_ctx.debug_draw_nav.load(std::sync::atomic::Ordering::Relaxed);
+                            self.lua_ctx.debug_draw_nav.store(!cur, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if self.play_mode == PlayMode::Edit && !ui.ctx().egui_wants_keyboard_input() {
+                            if self.workspace == EditorWorkspace::Modeler {
+                                if ui.ctx().input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
+                                    self.forge_undo();
+                                }
+                                if ui.ctx().input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
+                                    self.forge_redo();
+                                }
+                                if ui.ctx().input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::D)) {
+                                    if let Some(idx) = self.forge_selected_part {
+                                        if idx < self.forge_recipe.parts.len() {
+                                            self.push_forge_undo();
+                                            let mut cloned = self.forge_recipe.parts[idx].clone();
+                                            cloned.name = format!("{}_copy", cloned.name);
+                                            cloned.position[0] += 0.25;
+                                            self.forge_recipe.parts.insert(idx + 1, cloned);
+                                            self.forge_selected_part = Some(idx + 1);
+                                            self.forge_dirty = true;
+                                        }
+                                    }
+                                }
+                                if ui.ctx().input(|i| i.key_pressed(egui::Key::F)) {
+                                    let target = self.forge_selected_part
+                                        .and_then(|idx| self.forge_recipe.parts.get(idx))
+                                        .map(|p| Vec3::from(p.position))
+                                        .unwrap_or(Vec3::ZERO);
+                                    let offset = self.camera.eye - self.camera.target;
+                                    let dir = if offset.length_squared() > 0.1 { offset.normalize() } else { Vec3::new(0.0, 0.5, 1.0).normalize() };
+                                    self.camera.target = target;
+                                    self.camera.eye = target + dir * 3.5;
+                                }
+                            } else {
+                                if ui.ctx().input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::D)) {
+                                    self.duplicate_selected();
+                                }
+                                if ui.ctx().input(|i| i.key_pressed(egui::Key::F)) {
+                                    if let Some(sel) = self.selected_entity {
+                                        if let Ok(t) = self.world.get::<&Transform>(sel) {
+                                            let offset = self.camera.eye - self.camera.target;
+                                            let dir = if offset.length_squared() > 0.1 { offset.normalize() } else { Vec3::new(0.0, 0.5, 1.0).normalize() };
+                                            self.camera.target = t.position;
+                                            self.camera.eye = t.position + dir * 4.5;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if self.play_mode == PlayMode::Play && ui.ctx().input(|i| i.key_pressed(egui::Key::F5)) {
+                            let saves_dir = scripting::get_saves_dir();
+                            let _ = std::fs::create_dir_all(&saves_dir);
+                            let inv = self.lua_ctx.inventory.read().map(|i| i.clone()).unwrap_or_default();
+                            let objs: Vec<_> = self.lua_ctx.objectives.read().map(|o| o.iter().map(|x| serde_json::json!({ "id": x.id, "title": x.title, "completed": x.completed })).collect()).unwrap_or_default();
+                            let payload = serde_json::json!({ "_engine_inventory": inv, "_engine_objectives": objs });
+                            if let Ok(s) = serde_json::to_string_pretty(&payload) {
+                                let _ = std::fs::write(saves_dir.join("_quicksave.json"), s);
+                                self.add_toast("Quick-Save saved (F5)", egui::Color32::from_rgb(34, 197, 94));
+                            }
+                        }
+                        if self.play_mode == PlayMode::Play && ui.ctx().input(|i| i.key_pressed(egui::Key::F6)) {
+                            self.flycam_active = !self.flycam_active;
+                            let msg = if self.flycam_active { "QA Flycam ON (F6)" } else { "QA Flycam OFF" };
+                            self.add_toast(msg, egui::Color32::from_rgb(56, 189, 248));
+                        }
+                        if self.play_mode == PlayMode::Play && self.flycam_active {
+                            let fwd = (self.camera.target - self.camera.eye).normalize_or_zero();
+                            let right = fwd.cross(Vec3::Y).normalize_or_zero();
+                            let speed = 12.0 * dt;
+                            let mut delta = Vec3::ZERO;
+                            ui.ctx().input(|i| {
+                                if i.key_down(egui::Key::W) { delta += fwd * speed; }
+                                if i.key_down(egui::Key::S) { delta -= fwd * speed; }
+                                if i.key_down(egui::Key::D) { delta += right * speed; }
+                                if i.key_down(egui::Key::A) { delta -= right * speed; }
+                                if i.key_down(egui::Key::E) { delta += Vec3::Y * speed; }
+                                if i.key_down(egui::Key::Q) { delta -= Vec3::Y * speed; }
+                            });
+                            self.camera.eye += delta;
+                            self.camera.target += delta;
+                        }
+                        render_world_texts(&painter.with_clip_rect(viewport_rect), viewport_rect, &self.camera, &self.lua_ctx.world_texts);
+                        if self.play_mode == PlayMode::Play {
+                            render_gameplay_overlays(&painter.with_clip_rect(viewport_rect), ui.ctx(), viewport_rect, &self.camera, &self.lua_ctx.interact_prompts, &self.lua_ctx.objectives, &self.lua_ctx.active_dialogue, &self.lua_ctx.pending_dialogue_choices);
+                        }
                         if let Ok(labels) = self.lua_ctx.world_labels.read() {
                             for label in labels.values() {
                                 let mut found_pos = None;
@@ -9420,6 +12827,12 @@ impl EngineState {
                                             }
                                             ui.separator();
                                             ui.checkbox(&mut self.debug_colliders, "Colliders");
+                                            ui.toggle_value(&mut self.fxaa_enabled, "FXAA");
+                                            ui.toggle_value(&mut self.post_process_settings.bloom_enabled, "Bloom");
+                                            let mut nav_dbg = self.lua_ctx.debug_draw_nav.load(std::sync::atomic::Ordering::Relaxed);
+                                            if ui.toggle_value(&mut nav_dbg, "Nav").changed() {
+                                                self.lua_ctx.debug_draw_nav.store(nav_dbg, std::sync::atomic::Ordering::Relaxed);
+                                            }
                                             ui.separator();
                                             let sky_label = match self.environment_settings.sky_mode.as_str() {
                                                 "space" => "Sky: Space",
@@ -9992,7 +13405,7 @@ impl EngineState {
                             let prev_intensity = self.music_forge_intensity;
                             ui.add(egui::Slider::new(&mut self.music_forge_intensity, 0.0..=1.0).text("Intensidad (0.0 Ambiente -> 1.0 Batalla)"));
                             if (self.music_forge_intensity - prev_intensity).abs() > 0.005 {
-                                if let Ok(audio) = self.audio.lock() {
+                                if let Ok(mut audio) = self.audio.lock() {
                                     audio.set_music_intensity(self.music_forge_intensity);
                                 }
                             }
@@ -10021,6 +13434,68 @@ impl EngineState {
                             if ui.button("Bake to assets/music/...").clicked() {
                                 bake_music_trigger = true;
                             }
+
+                            ui.separator();
+                            ui.collapsing("🎛 Mini-DAW & Mix Feedback", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("BPM:");
+                                    ui.add(egui::DragValue::new(&mut self.daw_project.bpm).range(40.0..=220.0).speed(1.0));
+                                    if ui.small_button("Analyze Mix").clicked() {
+                                        self.daw_last_report = Some(self.daw_project.render_and_analyze().1);
+                                    }
+                                    if ui.small_button("Listen & Auto-Mix").clicked() {
+                                        self.daw_last_report = Some(self.daw_project.auto_mix());
+                                        self.add_toast("DAW Auto-Mix applied", egui::Color32::from_rgb(34, 197, 94));
+                                    }
+                                    if ui.small_button("Export & Play 3 Stems").clicked() {
+                                        if let Ok(res) = self.daw_project.export_stems() {
+                                            if let Ok(mut audio) = self.audio.lock() {
+                                                let _ = audio.play_dynamic_music(&res.name, 0.5);
+                                            }
+                                            self.add_toast(format!("Playing DAW '{}'", res.name), egui::Color32::from_rgb(56, 189, 248));
+                                        }
+                                    }
+                                });
+                                for tr in &mut self.daw_project.tracks {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(&tr.name).strong());
+                                        ui.checkbox(&mut tr.mute, "M");
+                                        ui.checkbox(&mut tr.solo, "S");
+                                        ui.add(egui::Slider::new(&mut tr.volume, 0.0..=1.5).text("Vol"));
+                                        ui.add(egui::DragValue::new(&mut tr.pan).range(-1.0..=1.0).speed(0.05).prefix("Pan:"));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        for step in 0..16 {
+                                            let has_note = tr.notes.iter().any(|n| n.step % 16 == step);
+                                            let btn = egui::Button::new(format!("{}", (step % 4) + 1))
+                                                .min_size(egui::vec2(16.0, 16.0))
+                                                .fill(if has_note { egui::Color32::from_rgb(56, 189, 248) } else { egui::Color32::from_rgb(30, 41, 59) });
+                                            if ui.add(btn).clicked() {
+                                                if has_note {
+                                                    tr.notes.retain(|n| n.step % 16 != step);
+                                                } else {
+                                                    let default_midi = match tr.kind {
+                                                        daw::TrackKind::Drums => if step % 4 == 0 { 36 } else { 42 },
+                                                        daw::TrackKind::SubBass => 36,
+                                                        daw::TrackKind::Pad => 60,
+                                                        _ => 67,
+                                                    };
+                                                    tr.notes.push(daw::NoteEvent { step, note_midi: default_midi, length_steps: 1, velocity: 0.85 });
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                if let Some(rep) = &self.daw_last_report {
+                                    ui.label(format!(
+                                        "Peak: {:.1} dB | RMS: {:.1} dB | Crest: {:.1} dB | Pitch: {}",
+                                        rep.peak_db, rep.rms_db, rep.crest_factor_db, rep.dominant_pitch_classes.join(",")
+                                    ));
+                                    if !rep.warnings.is_empty() {
+                                        ui.colored_label(egui::Color32::from_rgb(250, 204, 21), format!("Warnings: {}", rep.warnings.join(", ")));
+                                    }
+                                }
+                            });
 
                             ui.add_space(8.0);
                             if ui.button("Cerrar").clicked() {
@@ -10711,9 +14186,9 @@ impl EngineState {
             screen_width: self.gpu.config.width as f32,
             screen_height: self.gpu.config.height as f32,
             chromatic_aberration: self.post_process_settings.chromatic_aberration,
-            _pad0: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
+            fxaa_enabled: if self.fxaa_enabled { 1.0 } else { 0.0 },
+            saturation: self.pp_saturation,
+            contrast: self.pp_contrast,
         };
         self.gpu.queue.write_buffer(
             &self.gpu.post_process.uniform_buffer,
@@ -10722,6 +14197,7 @@ impl EngineState {
         );
 
         // 0. Directional Shadow Pass (Depth Only, 2048x2048)
+        if !(self.vtuber_studio.enabled && !self.vtuber_studio.shadows_enabled) {
         self.gpu.update_shadow_camera(
             self.camera.target,
             self.active_sun_dir,
@@ -10768,6 +14244,7 @@ impl EngineState {
                     shadow_pass.draw_indexed(0..mesh_gpu.num_indices, 0, 0..instances.len() as u32);
                 }
             }
+        }
         }
 
         // 0.5. Render-To-Texture (RTT) Secondary Camera Passes (Budgeted & Round-Robin)
@@ -10877,6 +14354,7 @@ impl EngineState {
                     debug_line_vertices: None,
                     show_grid: false,
                     view_mode: renderer::ViewMode::Lit,
+                    vrm_pass: None,
                 };
                 self.gpu.render_scene_pass(&mut encoder, &rtt_pass_params);
             }
@@ -10888,6 +14366,58 @@ impl EngineState {
         if !particle_instances.is_empty() {
             self.gpu.ensure_mesh("quad");
         }
+        let vrm_draws: Vec<crate::vrm::VrmDrawItem> = if self.workspace != EditorWorkspace::Modeler {
+            let mut list = Vec::new();
+            let mut bone_mats_scratch: Vec<[[f32; 4]; 4]> = Vec::new();
+            for entity_ref in self.world.iter() {
+                if let Some(part) = entity_ref.get::<&crate::vrm::loader::VrmMeshPart>() {
+                    let mesh_world = if let Some((mat, _)) = world_transforms.get(&entity_ref.entity()) {
+                        *mat
+                    } else if let Some(t) = entity_ref.get::<&Transform>() {
+                        t.matrix()
+                    } else {
+                        glam::Mat4::IDENTITY
+                    };
+                    if let Some(skin) = &part.skin {
+                        if let Some(gpu_mesh) = self.vrm_sys.meshes.get(&part.vrm_mesh_key) {
+                            let mesh_inv = mesh_world.inverse();
+                            bone_mats_scratch.clear();
+                            for (j_ent, ibm) in skin
+                                .joint_entities
+                                .iter()
+                                .zip(skin.inverse_bind_matrices.iter())
+                            {
+                                let j_mat = world_transforms
+                                    .get(j_ent)
+                                    .map(|(m, _)| *m)
+                                    .unwrap_or(glam::Mat4::IDENTITY);
+                                bone_mats_scratch.push((mesh_inv * j_mat * *ibm).to_cols_array_2d());
+                            }
+                            gpu_mesh
+                                .morph_gpu
+                                .update_bones(&self.gpu.queue, &bone_mats_scratch);
+                        }
+                    }
+                    let model_mat = mesh_world.to_cols_array_2d();
+                    list.push(crate::vrm::VrmDrawItem {
+                        mesh_key: part.vrm_mesh_key.clone(),
+                        material_key: part.material_key.clone(),
+                        instance: InstanceRaw {
+                            model: model_mat,
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            extra: [0.0; 4],
+                            uv_offset: [0.0, 0.0],
+                            uv_scale: [1.0, 1.0],
+                            fresnel: [0.0; 4],
+                            pbr_params: [0.0, 0.5, 1.0, 1.0],
+                        },
+                    });
+                }
+            }
+            list
+        } else {
+            Vec::new()
+        };
         {
             let pass_params = renderer::ScenePassParams {
                 label: "3D Scene Pass",
@@ -10916,6 +14446,11 @@ impl EngineState {
                 },
                 show_grid: !is_playing,
                 view_mode: self.view_mode,
+                vrm_pass: if !vrm_draws.is_empty() {
+                    Some((&self.vrm_sys, &vrm_draws))
+                } else {
+                    None
+                },
             };
             self.gpu.render_scene_pass(&mut encoder, &pass_params);
         }
@@ -11105,9 +14640,126 @@ impl EngineState {
     }
 }
 
+fn render_world_texts(
+    painter: &egui::Painter,
+    viewport_rect: egui::Rect,
+    cam: &camera::Camera,
+    world_texts: &std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, scripting::WorldTextItem>>>,
+) {
+    let Ok(texts) = world_texts.read() else { return; };
+    if texts.is_empty() {
+        return;
+    }
+    let vp = cam.build_view_projection_matrix();
+    for item in texts.values() {
+        let clip = vp * glam::Vec4::new(item.position[0], item.position[1], item.position[2], 1.0);
+        if clip.w <= 0.01 {
+            continue;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.x.abs() > 1.1 || ndc.y.abs() > 1.1 {
+            continue;
+        }
+        let sx = viewport_rect.min.x + (ndc.x * 0.5 + 0.5) * viewport_rect.width();
+        let sy = viewport_rect.min.y + (0.5 - ndc.y * 0.5) * viewport_rect.height();
+        let font = egui::FontId::proportional(item.size);
+        let col = egui::Color32::from_rgba_unmultiplied(
+            (item.color[0].clamp(0.0, 1.0) * 255.0) as u8,
+            (item.color[1].clamp(0.0, 1.0) * 255.0) as u8,
+            (item.color[2].clamp(0.0, 1.0) * 255.0) as u8,
+            (item.color[3].clamp(0.0, 1.0) * 255.0) as u8,
+        );
+        let pos = egui::pos2(sx, sy);
+        painter.text(pos + egui::vec2(1.0, 1.0), egui::Align2::CENTER_CENTER, &item.text, font.clone(), egui::Color32::from_black_alpha(180));
+        painter.text(pos, egui::Align2::CENTER_CENTER, &item.text, font, col);
+    }
+}
+
+fn render_gameplay_overlays(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    viewport_rect: egui::Rect,
+    cam: &camera::Camera,
+    interact_prompts: &std::sync::Arc<std::sync::RwLock<std::collections::HashMap<String, scripting::InteractPromptItem>>>,
+    objectives: &std::sync::Arc<std::sync::RwLock<Vec<scripting::ObjectiveItem>>>,
+    active_dialogue: &std::sync::Arc<std::sync::RwLock<Option<scripting::DialogueState>>>,
+    pending_dialogue_choices: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    if let Ok(prompts) = interact_prompts.read() {
+        if !prompts.is_empty() {
+            let vp = cam.build_view_projection_matrix();
+            for item in prompts.values() {
+                let clip = vp * glam::Vec4::new(item.position[0], item.position[1], item.position[2], 1.0);
+                if clip.w <= 0.01 {
+                    continue;
+                }
+                let ndc = clip.truncate() / clip.w;
+                if ndc.x.abs() > 1.05 || ndc.y.abs() > 1.05 {
+                    continue;
+                }
+                let sx = viewport_rect.min.x + (ndc.x * 0.5 + 0.5) * viewport_rect.width();
+                let sy = viewport_rect.min.y + (0.5 - ndc.y * 0.5) * viewport_rect.height();
+                let label = format!("[{}] {}", item.key_hint, item.text);
+                let pill = egui::Rect::from_center_size(egui::pos2(sx, sy), egui::vec2((label.len() as f32 * 8.0 + 18.0).max(80.0), 26.0));
+                painter.rect_filled(pill, egui::CornerRadius::same(6), egui::Color32::from_rgba_unmultiplied(15, 23, 42, 215));
+                painter.rect_stroke(pill, egui::CornerRadius::same(6), egui::Stroke::new(1.2, egui::Color32::from_rgb(56, 189, 248)), egui::StrokeKind::Outside);
+                painter.text(pill.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), egui::Color32::WHITE);
+            }
+        }
+    }
+    if let Ok(objs) = objectives.read() {
+        if !objs.is_empty() {
+            let mut y = viewport_rect.min.y + 18.0;
+            let x = viewport_rect.max.x - 240.0;
+            let panel = egui::Rect::from_min_size(egui::pos2(x - 10.0, y - 8.0), egui::vec2(236.0, objs.len() as f32 * 22.0 + 30.0));
+            painter.rect_filled(panel, egui::CornerRadius::same(6), egui::Color32::from_rgba_unmultiplied(12, 16, 24, 185));
+            painter.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, "OBJETIVOS", egui::FontId::proportional(12.0), egui::Color32::from_rgb(56, 189, 248));
+            y += 18.0;
+            for o in objs.iter() {
+                let prefix = if o.completed { "✓ " } else { "• " };
+                let col = if o.completed { egui::Color32::from_rgb(148, 163, 184) } else { egui::Color32::WHITE };
+                painter.text(egui::pos2(x, y), egui::Align2::LEFT_TOP, format!("{}{}", prefix, o.title), egui::FontId::proportional(13.0), col);
+                y += 20.0;
+            }
+        }
+    }
+    let dlg_opt = active_dialogue.read().ok().and_then(|d| d.clone());
+    if let Some(dlg) = dlg_opt {
+        let box_w = (viewport_rect.width() * 0.62).clamp(320.0, 680.0);
+        let box_h = 90.0 + dlg.options.len() as f32 * 28.0;
+        let box_rect = egui::Rect::from_center_size(
+            egui::pos2(viewport_rect.center().x, viewport_rect.max.y - box_h * 0.5 - 24.0),
+            egui::vec2(box_w, box_h),
+        );
+        painter.rect_filled(box_rect, egui::CornerRadius::same(8), egui::Color32::from_rgba_unmultiplied(10, 14, 22, 225));
+        painter.rect_stroke(box_rect, egui::CornerRadius::same(8), egui::Stroke::new(1.5, egui::Color32::from_rgb(56, 189, 248)), egui::StrokeKind::Outside);
+        painter.text(egui::pos2(box_rect.min.x + 16.0, box_rect.min.y + 12.0), egui::Align2::LEFT_TOP, &dlg.speaker, egui::FontId::proportional(15.0), egui::Color32::from_rgb(56, 189, 248));
+        painter.text(egui::pos2(box_rect.min.x + 16.0, box_rect.min.y + 34.0), egui::Align2::LEFT_TOP, &dlg.text, egui::FontId::proportional(14.0), egui::Color32::WHITE);
+        let clicked_pos = ctx.input(|i| if i.pointer.primary_clicked() { i.pointer.interact_pos() } else { None });
+        for (idx, opt) in dlg.options.iter().enumerate() {
+            let oy = box_rect.min.y + 66.0 + idx as f32 * 28.0;
+            let btn_rect = egui::Rect::from_min_size(egui::pos2(box_rect.min.x + 16.0, oy), egui::vec2(box_w - 32.0, 24.0));
+            let hovered = ctx.input(|i| i.pointer.hover_pos()).map(|p| btn_rect.contains(p)).unwrap_or(false);
+            let bg = if hovered { egui::Color32::from_rgb(30, 58, 95) } else { egui::Color32::from_rgb(20, 28, 42) };
+            painter.rect_filled(btn_rect, egui::CornerRadius::same(4), bg);
+            painter.text(egui::pos2(btn_rect.min.x + 10.0, btn_rect.center().y), egui::Align2::LEFT_CENTER, format!("{}. {}", idx + 1, opt), egui::FontId::proportional(13.0), egui::Color32::WHITE);
+            if clicked_pos.map(|p| btn_rect.contains(p)).unwrap_or(false) {
+                if let Ok(mut q) = pending_dialogue_choices.lock() {
+                    q.push(opt.clone());
+                }
+                if let Ok(mut d) = active_dialogue.write() {
+                    *d = None;
+                }
+            }
+        }
+    }
+}
+
 pub struct App {
     state: Option<EngineState>,
     is_play_mode: bool,
+    vtuber_mode: bool,
+    last_frame_instant: std::time::Instant,
     target_scene: String,
     custom_title: Option<String>,
     custom_size: Option<(u32, u32)>,
@@ -11120,6 +14772,7 @@ pub struct App {
 impl App {
     pub fn new(
         is_play_mode: bool,
+        vtuber_mode: bool,
         target_scene: String,
         custom_title: Option<String>,
         custom_size: Option<(u32, u32)>,
@@ -11131,6 +14784,8 @@ impl App {
         Self {
             state: None,
             is_play_mode,
+            vtuber_mode,
+            last_frame_instant: std::time::Instant::now(),
             target_scene,
             custom_title,
             custom_size,
@@ -11164,6 +14819,15 @@ impl ApplicationHandler for App {
                     .create_window(window_attributes)
                     .expect("Failed to create winit window"),
             );
+            if self.is_play_mode {
+                if let Ok(img) = image::open("assets/icon.png") {
+                    let rgba = img.to_rgba8();
+                    let (iw, ih) = rgba.dimensions();
+                    if let Ok(icon) = winit::window::Icon::from_rgba(rgba.into_raw(), iw, ih) {
+                        window.set_window_icon(Some(icon));
+                    }
+                }
+            }
             if self.fullscreen {
                 window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
             }
@@ -11171,7 +14835,7 @@ impl ApplicationHandler for App {
             window.set_minimized(false);
             window.focus_window();
             window.request_user_attention(Some(winit::window::UserAttentionType::Critical));
-            let state = pollster::block_on(EngineState::new(
+            let mut state = pollster::block_on(EngineState::new(
                 window.clone(),
                 self.is_play_mode,
                 self.target_scene.clone(),
@@ -11179,6 +14843,9 @@ impl ApplicationHandler for App {
                 self.mcp_token.clone(),
                 self.mcp_port,
             ));
+            if self.vtuber_mode {
+                state.enable_vtuber_studio();
+            }
             window.set_visible(true);
             window.set_minimized(false);
             window.focus_window();
@@ -11219,19 +14886,55 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         event_loop.set_control_flow(ControlFlow::Poll);
         if let Some(state) = &mut self.state {
+            if state.vtuber_studio.enabled && state.vtuber_studio.target_fps > 0 {
+                let frame_dur = std::time::Duration::from_secs_f64(
+                    1.0 / (state.vtuber_studio.target_fps as f64),
+                );
+                let elapsed = self.last_frame_instant.elapsed();
+                if elapsed < frame_dur {
+                    std::thread::sleep(
+                        (frame_dur - elapsed).min(std::time::Duration::from_millis(8)),
+                    );
+                    return;
+                }
+                self.last_frame_instant = std::time::Instant::now();
+            }
             state.window.request_redraw();
         }
     }
 }
 
 pub fn resolve_workspace_root() -> std::path::PathBuf {
-    // If current working directory already has assets/, we are in the project root!
+    let has_standalone_cfg = std::path::Path::new("game_config.json").is_file()
+        || std::path::Path::new("game.json").is_file();
+
+    if !has_standalone_cfg {
+        if let Ok(exe_path) = std::env::current_exe() {
+            // Check if exe is inside a cargo target directory: find ancestor named "target"
+            // Prefer the real project root (Cargo.toml + assets/) even if target/release/assets/ exists.
+            let mut cur = exe_path.parent();
+            while let Some(dir) = cur {
+                if dir.file_name().map_or(false, |name| name == "target") {
+                    if let Some(project_root) = dir.parent() {
+                        let dev_assets = project_root.join("assets");
+                        if dev_assets.is_dir() && project_root.join("Cargo.toml").is_file() {
+                            let _ = std::env::set_current_dir(project_root);
+                            return project_root.to_path_buf();
+                        }
+                    }
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+
+    // If current working directory already has assets/, use it!
     if std::path::Path::new("assets").is_dir() {
         return std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     }
 
     if let Ok(exe_path) = std::env::current_exe() {
-        // Check if exe is inside a cargo target directory: find ancestor named "target"
+        // Fallback: target ancestor without Cargo.toml check
         let mut cur = exe_path.parent();
         while let Some(dir) = cur {
             if dir.file_name().map_or(false, |name| name == "target") {
@@ -11335,6 +15038,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     let mut is_play_mode = false;
+    let mut vtuber_mode = false;
     let mut target_scene = "assets/scene.json".to_string();
     let mut custom_title = None;
     let mut custom_size = None;
@@ -11352,6 +15056,7 @@ fn main() {
 
     if let Some(cfg) = exporter::check_auto_boot_game() {
         is_play_mode = true;
+        vtuber_mode = cfg.vtuber_mode;
         target_scene = cfg.entry_scene;
         custom_title = Some(cfg.title);
         custom_size = Some((cfg.width, cfg.height));
@@ -11366,6 +15071,9 @@ fn main() {
                 target_scene = args[i + 1].clone();
                 i += 1;
             }
+        } else if args[i] == "--vtuber" {
+            is_play_mode = true;
+            vtuber_mode = true;
         } else if args[i] == "--fullscreen" {
             fullscreen = true;
         } else if args[i] == "--export" {
@@ -11454,6 +15162,7 @@ fn main() {
 
     let mut app = App::new(
         is_play_mode,
+        vtuber_mode,
         target_scene,
         custom_title,
         custom_size,
@@ -11465,6 +15174,7 @@ fn main() {
     event_loop
         .run_app(&mut app)
         .expect("Error running event loop");
+    std::process::exit(0);
 }
 
 #[cfg(test)]

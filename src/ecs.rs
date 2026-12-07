@@ -131,6 +131,8 @@ pub struct PbrMaterial {
     pub normal_scale: f32,
     #[serde(default = "default_pbr_one")]
     pub emissive_intensity: f32,
+    #[serde(default)]
+    pub subsurface_wrap: f32,
 }
 
 fn default_pbr_zero() -> f32 { 0.0 }
@@ -147,6 +149,7 @@ impl Default for PbrMaterial {
             roughness: 0.5,
             normal_scale: 1.0,
             emissive_intensity: 1.0,
+            subsurface_wrap: 0.0,
         }
     }
 }

@@ -13,22 +13,7 @@
     - Use Texture Forge (`forge_create_texture`), Asset Forge (`forge_create_model`), Procedural Rig (`forge_create_rigged_character`), and VFX Forge (`forge_spawn_vfx`) instead of plain untextured grey blocks.
     - Safe lighting & bloom: `bloom_intensity: 0.25..0.45`, `bloom_threshold: 0.8`, `exposure: 1.0`. Avoid `emissive > 0.2` on large grounds/buildings to prevent washed-out white overexposure. Use gentle fog (`fog_density: 0.002..0.008`).
   - Cleanup rule: When resetting game state in scripts, always call `ui_clear()`, `clear_timers()`, and `clear_events()`.
-- Mini Example: Movement + Declarative HUD (`assets/scripts/player.lua`):
-```lua
-local score, speed = 0, 5.0
-function on_update(entity, dt)
-    local mx, mz = 0, 0
-    if is_key_down("W") then mz = mz - 1 end
-    if is_key_down("S") then mz = mz + 1 end
-    if is_key_down("A") then mx = mx - 1 end
-    if is_key_down("D") then mx = mx + 1 end
-    entity.x = entity.x + mx * speed * dt
-    entity.z = entity.z + mz * speed * dt
-    entity.ry = entity.ry + 1.2 * dt -- rot in radians
-    ui_panel("hud_bg", "top_left", 16, 16, 160, 42, 0.1, 0.12, 0.16, 0.85)
-    ui_label("hud_txt", "top_left", 28, 28, "Score: " .. score, 14, 0.4, 0.9, 1.0)
-end
-```
+- Mini Example: `function on_update(e,dt) e.x=e.x+5*dt; ui_panel("bg","top_left",16,16,160,42,0.1,0.12,0.16,0.85); ui_label("txt","top_left",28,28,"Score:"..score,14,0.4,0.9,1) end`
 
 ## scene_json
 ```json
@@ -147,7 +132,9 @@ Camera modes: `"2d"`, `"3d"`. Ortho size controls orthographic zoom in 2D.
 - Music Forge (Procedural Adaptive Synthesis):
   - `play_music_preset(preset_name)`: Presets: `"space_ambient"`, `"boss_battle"`, `"cyber_action"`, `"menu_chill"`, `"synthwave"`.
   - `play_music_recipe(json_str)`: Plays serialized `MusicRecipe`.
-  - `set_music_intensity(0.0_to_1.0)`: Dynamic adaptive layer blending.
+  - `play_dynamic_music(track_name, [fade_sec])`, `stop_dynamic_music([fade_sec])`: Plays/fades 3 synchronized stems (`_ambient`, `_tension`, `_action`) blended by `set_music_intensity(0..1)`.
+  - `set_music_intensity(0.0_to_1.0)`: Dynamic adaptive layer blending (0=ambient, 0.5=+tension, 1=+action).
+  - **Audio Rule:** Never generate music/SFX with raw sine waves without an ADSR envelope; use `generate_music_track` or `forge_create_music` with a preset matching the scene.
   - `stop_music()`: Stops adaptive music stream.
 
 ## lua_ai_rig
@@ -169,10 +156,16 @@ Camera modes: `"2d"`, `"3d"`. Ortho size controls orthographic zoom in 2D.
   - `play_preset_anim(entity_id, preset_name, [loop])`: Presets: `"idle_breathe"`, `"walk_bob"`, `"spin_continuous"`.
   - `stop_anim(entity_id)`, `set_anim_speed(entity_id, speed)`, `is_anim_playing(entity_id) -> bool`
 - Procedural Rig (Biomechanical Locomotion & Aiming):
-  - `rig_set_look_target(entity_id, x, y, z)`: Head/turret look-at tracking.
-  - `rig_clear_look_target(entity_id)`
-  - `rig_trigger_recoil(entity_id, strength)`: Weapon kickback impulse with spring decay.
+  - `rig_set_look_target(entity_id, x, y, z)`, `rig_clear_look_target(entity_id)`, `rig_trigger_recoil(entity_id, strength)`
+  - `rig_attach_part(entity_id, bone_name, part_entity_id, [ox, oy, oz])`, `rig_detach_part(entity_id, part_entity_id)`: Attaches/detaches `.glb` or modeler props to rig bones (`"head"`, `"torso"`, `"arm_l"`, `"arm_r"`, `"leg_l"`, `"leg_r"`, `"weapon"`).
   - `solve_ik_2bone(rx, ry, rz, tx, ty, tz, len1, len2) -> { jx, jy, jz, ... }|nil`: 2-bone analytical IK.
+  - `set_world_text(id, text, x, y, z, [r, g, b, a], [size])`, `remove_world_text(id)`, `clear_world_texts()`: 3D projected world-space labels.
+  - `rtt_set_effect(target_id, effect, [strength])` (`"night_vision"`, `"scanlines"`, `"static"`, `"alert"`, `"none"`), `cam_spline_play(points, targets, duration, [loop])`, `cam_spline_stop()`.
+  - `set_blob_shadow(id, entity_id, [radius], [opacity], [ground_y])`, `remove_blob_shadow(id)`, `spawn_decal(x, y, z, nx, ny, nz, size, [r, g, b, a], [lifetime])`.
+  - `set_interact_prompt(id, key_hint, text, x, y, z)`, `clear_interact_prompt(id)`, `set_objective(id, title, [completed])`, `clear_objectives()`, `net_send_proximity_audio(x, y, z, max_dist, sound_or_tone, [freq], [dur], [vol])`.
+  - `generate_sfx(name, preset, [seed])`, `debug_draw_nav(bool)` (`F4`), `set_atmosphere_preset(name)` (`"panopticon_night"`, `"cyber_rain"`, `"noon_clear"`, `"industrial_hazard"`, `"deep_space"`).
+  - `inv_add(item, [qty])`, `inv_remove(item, [qty])`, `inv_has(item, [qty])`, `inv_count(item)`, `inv_list()`, `inv_clear()`, `start_dialogue(speaker, text, [options])`, `close_dialogue()`, `is_dialogue_open()`, `poll_dialogue_choice()`.
+  - `can_see_entity(from_id, to_id, fov_deg, max_dist) -> bool`, `set_max_health(id, max_hp)`, `damage_entity(id, amount, [src])`, `heal_entity(id, amount)`, `get_health(id)`, `cam_set_fov(deg, [speed])`, `ui_minimap(id, x, y, size, [range], [player_id])`.
 
 ## player_templates
 - `forge_spawn_controller({ controller_type, [entity_id], [position], [voxel_collision], [speed], [jump_force], [overwrite] })`:
@@ -200,6 +193,10 @@ Recommended 4-step autonomous loop for AI agents (default `http://127.0.0.1:3030
    - Call `get_performance_stats` to verify 60+ FPS, draw calls, and entity counts.
    - To stop or reset: call `set_play_mode({ playing: false })`.
 
+### 3D Assets & Visual QA Rules
+- **Native-First Modeling:** Always create props, buildings, and characters using native MCP `forge_*` generators, `procedural_rig`, or `src/modeler.rs`. Never write external Python or Blender generator scripts unless explicitly requested.
+- **Close-Up Viewport Verification:** After creating or modifying 3D models or materials, disable `Colliders` and move the editor camera within 1.5–2.0 m of the target entity in Edit mode before calling `capture_viewport`.
+
 MCP Tools Directory:
 - `get_engine_docs({ topic })`: Compact API signatures and schemas (topics: all, quickstart, scene_json, lua_core, lua_ui, lua_vfx_audio, lua_ai_rig, mcp_workflow).
 - `inspect_world()`: Returns active camera and entity definitions JSON.
@@ -215,9 +212,15 @@ MCP Tools Directory:
 - `get_scene_tree()`: Hierarchical parent-child tree and entity components.
 - `get_performance_stats()`: Profiler metrics (FPS, frame_time_ms, entities, draw_calls, particles, bodies).
 - `forge_create_model({ name, mesh, color, ... })`: Spawns 3D mesh with procedural material.
+- `modeler_mesh_op({ operation, [recipe], [material], [output_name], ... })`: Pure mesh operators (`"mirror_x"`, `"bevel"`, `"subdivide"`, `"taper"`, `"bend"`, `"inset_extrude"`, `"sweep_tube"`, `"loft"`, `"array_linear"`, `"array_radial"`, `"auto_smooth"`, `"weld"`, `"decimate"`, `"sdf_boolean"` res<=96, `"taubin_smooth"`, `"paint_gradient"`, `"paint_sss_blush"`, `"bake_ao_tinted"`, `"normalize"`, `"auto_uv"`, `"bake_ao"`, `"run_pipeline"` multi-material `.glb`).
 - `forge_bake_glb({ mesh_type, path })`: Exports procedural geometric mesh as GLB.
 - `forge_create_texture({ style, filename, size, seed, color_tint })`: Generates procedural texture PNG.
+- `generate_pbr_texture({ name, preset, [base_color], [seed] })`: Generates 512x512 tileable `_albedo.png`, `_normal.png` (Sobel), `_roughness.png` (`"kevlar_tactical"`, `"woven_fabric"`, `"brushed_metal"`, `"worn_concrete"`).
 - `forge_create_music({ preset, recipe, bake_path, play_now, intensity })`: Synthesizes procedural adaptive music.
+- `generate_music_track({ name, preset, [bpm], [bars], [seed] })`: Synthesizes 3 synced WAV stems (`_ambient`, `_tension`, `_action`) in `assets/audio/` (`"cyber_surveillance"`, `"cosmic_ambient"`, `"industrial_boss"`, `"tense_stealth"`).
+- `generate_sfx({ name, preset, [seed] })`: Synthesizes Foley WAV (`"footstep_concrete"`, `"footstep_metal"`, `"door_hydraulic"`, `"terminal_beep"`, `"alarm_loop"`, `"gunshot_suppressed"`, `"glass_break"`).
+- `daw_create_project({ name, preset, [bpm], [bars], [seed] })`, `daw_edit_track({ project_name, track_id, ... })`, `daw_analyze_mix({ project_name, [auto_mix], [export_stems] })`: Multi-track Mini-DAW with FFT/RMS/Chromagram mix listening & auto-mix feedback.
+- `audit_scene({ path })`: Audits scene JSON for missing assets, `lint_lua` errors, light count, and iGPU entity budget warnings.
 - `set_music_intensity({ intensity })`: Blends adaptive music intensity layers (0.0 to 1.0).
 - `forge_generate_terrain({ recipe, bake_path, add_to_scene })`: Generates procedural heightmap terrain.
 - `forge_generate_dungeon({ recipe, add_to_scene })`: Generates procedural grid dungeon.
@@ -235,5 +238,5 @@ MCP Tools Directory:
 - `get_frame_metrics()`: Rolling CPU stage histograms (last 120 frames) with count/avg/min/p50/p95/p99/max in ms. Keys: `mcp_hot_reload`, `physics_snapshot`, `lua_update`, `timers_events`, `forces_and_moves`, `physics_step`, `collision_callbacks`, `scene_drains`, `transforms`, `batch_build`, `render_submit`, `frame`. `run_benchmark({ name, iterations })`: Runs an in-engine micro-benchmark on the engine thread (blocks one frame; iterations clamped to 1..=1000). Names: `world_transforms`, `nav_bake`, `nav_find_path`, `json_to_lua`, `scene_apply_extract`, `voxel_raycast`, `all`. Returns the same stats shape as `get_frame_metrics`; use `all` for a baseline sweep before optimizing.
 - `lint_lua({ path } | { code })`: Static Lua contract linter (forbidden `set_hud_text`, `on_update` signature, legacy transform globals, degree rotations, reset cleanup, mouse-delta shape, `hit.block_y`), returning `error_count`, `warning_count` and line/column diagnostics. `smoke_test_scene({ path })`: Parses a scene JSON, lints every referenced script, reports diagnostics and lists `player_controller_candidates`.
 - Path safety: all MCP path arguments must be workspace-relative. Absolute paths, Windows drive/UNC prefixes and `..` components are rejected with `-32602`; symlinks pointing outside the workspace are rejected too. Names used to build paths (`entity_id`, `output_name`, `filename`, etc.) cannot contain separators.
-- Editor Shortcuts: `F3` (Profiler CPU stage p95 histogram, Snapshot Rebuilds counter, RTT & Net metrics), `F11` (Fullscreen), `Ctrl+Z` (Undo), `Ctrl+Y` (Redo), `Ctrl+S` (Save), `W`/`E`/`R` (Gizmos), `🧲 Snap`. CLI: `--server [port]` (headless UDP game server), `--port <p>` (also headless UDP), `--mcp-port <p>` or `MOTOR_MCP_PORT` (MCP TCP port, default 3030), `--connect <ip:p>`.
+- Editor Shortcuts: `F3` (Profiler), `F4` (NavMesh Debug Overlay), `F5` (Play Quick-Save), `F6` (Play QA Flycam), `F11` (Fullscreen), `Ctrl+Z` (Undo), `Ctrl+Y` (Redo), `Ctrl+S` (Save), `W`/`E`/`R` (Gizmos), `🧲 Snap`. CLI: `--server [port]` (headless UDP game server), `--port <p>` (also headless UDP), `--mcp-port <p>` or `MOTOR_MCP_PORT` (MCP TCP port, default 3030), `--connect <ip:p>`.
 - Auth: Optional `--mcp-token <TOKEN>` (or `MOTOR_MCP_TOKEN`), requires `Authorization: Bearer <TOKEN>` header.

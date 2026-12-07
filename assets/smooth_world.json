@@ -1,0 +1,36 @@
+{
+  "camera": {
+    "mode": "3d",
+    "position": [0.0, 22.0, 26.0],
+    "target": [0.0, 12.0, 0.0],
+    "ortho_size": 10.0
+  },
+  "post_process": {
+    "bloom_enabled": true,
+    "bloom_intensity": 0.32,
+    "bloom_threshold": 0.8,
+    "vignette_intensity": 0.25,
+    "exposure": 1.0
+  },
+  "environment": {
+    "sky_mode": "gradient",
+    "zenith_color": [0.16, 0.42, 0.78],
+    "horizon_color": [0.58, 0.78, 0.94],
+    "fog_color": [0.62, 0.78, 0.90],
+    "fog_density": 0.0045,
+    "time_of_day": 9.5
+  },
+  "entities": [
+    {
+      "id": "player",
+      "mesh": "cube",
+      "position": [0.0, 16.0, 0.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [1.0, 1.0, 1.0],
+      "color": [1.0, 1.0, 1.0, 0.0],
+      "blend_mode": "translucent",
+      "parent": null,
+      "script": "assets/scripts/smooth_explorer.lua"
+    }
+  ]
+}

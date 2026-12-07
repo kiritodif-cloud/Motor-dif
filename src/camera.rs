@@ -38,6 +38,10 @@ pub struct Camera {
     pub lerp_cinematic: Option<CameraLerpState>,
     #[serde(skip)]
     pub orbit_cinematic: Option<CameraOrbitState>,
+    #[serde(skip)]
+    pub target_fovy: Option<f32>,
+    #[serde(skip)]
+    pub fov_smooth_speed: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +83,19 @@ impl Camera {
             follow_target: None,
             lerp_cinematic: None,
             orbit_cinematic: None,
+            target_fovy: None,
+            fov_smooth_speed: 8.0,
+        }
+    }
+
+    pub fn step_fov(&mut self, dt: f32) {
+        if let Some(tf) = self.target_fovy {
+            let alpha = (dt * self.fov_smooth_speed.max(1.0)).clamp(0.0, 1.0);
+            self.fovy += (tf - self.fovy) * alpha;
+            if (self.fovy - tf).abs() < 1e-4 {
+                self.fovy = tf;
+                self.target_fovy = None;
+            }
         }
     }
 
@@ -101,6 +118,8 @@ impl Camera {
             follow_target: None,
             lerp_cinematic: None,
             orbit_cinematic: None,
+            target_fovy: None,
+            fov_smooth_speed: 8.0,
         }
     }
 
@@ -411,6 +430,7 @@ pub struct CameraUniform {
     pub sun_dir: [f32; 4],
     pub sun_color: [f32; 4],
     pub fog_params: [f32; 4],
+    pub player_pos: [f32; 4],
 }
 
 impl CameraUniform {
@@ -425,6 +445,7 @@ impl CameraUniform {
             sun_dir: [0.5, 0.8, 0.4, 1.0],
             sun_color: [1.0, 0.98, 0.92, 0.0],
             fog_params: [0.0, 0.0, 100.0, 0.5],
+            player_pos: [0.0, -1000.0, 0.0, 0.0],
         }
     }
 
@@ -609,6 +630,69 @@ impl Frustum {
             if dist < -radius {
                 return false;
             }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CamSpline {
+    pub points: Vec<Vec3>,
+    pub targets: Vec<Vec3>,
+    pub duration: f32,
+    pub elapsed: f32,
+    pub active: bool,
+    pub loop_spline: bool,
+}
+
+fn catmull_rom_vec3(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, t: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+}
+
+pub fn sample_catmull_rom(pts: &[Vec3], u: f32) -> Vec3 {
+    if pts.is_empty() {
+        return Vec3::ZERO;
+    }
+    if pts.len() == 1 {
+        return pts[0];
+    }
+    let u = u.clamp(0.0, 1.0);
+    let segs = (pts.len() - 1) as f32;
+    let scaled = u * segs;
+    let i = (scaled.floor() as usize).min(pts.len() - 2);
+    let t = scaled - i as f32;
+    let p0 = pts[i.saturating_sub(1)];
+    let p1 = pts[i];
+    let p2 = pts[i + 1];
+    let p3 = pts[(i + 2).min(pts.len() - 1)];
+    catmull_rom_vec3(p0, p1, p2, p3, t)
+}
+
+impl CamSpline {
+    pub fn step(&mut self, dt: f32, cam: &mut Camera) -> bool {
+        if !self.active || self.points.len() < 2 || self.duration <= 1e-4 {
+            return false;
+        }
+        self.elapsed += dt.max(0.0);
+        if self.elapsed >= self.duration {
+            if self.loop_spline {
+                self.elapsed %= self.duration;
+            } else {
+                self.elapsed = self.duration;
+                self.active = false;
+            }
+        }
+        let u = (self.elapsed / self.duration).clamp(0.0, 1.0);
+        cam.eye = sample_catmull_rom(&self.points, u);
+        if self.targets.len() >= 2 {
+            cam.target = sample_catmull_rom(&self.targets, u);
+        } else if let Some(&t) = self.targets.first() {
+            cam.target = t;
         }
         true
     }

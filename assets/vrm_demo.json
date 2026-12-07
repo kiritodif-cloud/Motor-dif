@@ -1,0 +1,53 @@
+{
+  "camera": {
+    "mode": "3d",
+    "position": [0.0, 1.35, 2.2],
+    "target": [0.0, 1.15, 0.0],
+    "ortho_size": 5.0
+  },
+  "post_process": {
+    "bloom_enabled": false,
+    "bloom_intensity": 0.0,
+    "bloom_threshold": 1.0,
+    "vignette_intensity": 0.1,
+    "exposure": 1.0,
+    "chromatic_aberration": 0.0
+  },
+  "environment": {
+    "sky_mode": "gradient",
+    "zenith_color": [0.14, 0.18, 0.28],
+    "horizon_color": [0.28, 0.34, 0.46],
+    "fog_color": [0.20, 0.25, 0.36],
+    "fog_density": 0.001,
+    "time_of_day": null,
+    "fog_mode": null,
+    "fog_start": null,
+    "fog_end": null
+  },
+  "entities": [
+    {
+      "id": "ground_pad",
+      "mesh": "cylinder",
+      "position": [0.0, -0.05, 0.0],
+      "rotation": [0.0, 0.0, 0.0],
+      "scale": [2.5, 0.1, 2.5],
+      "texture": null,
+      "parent": null,
+      "color": [0.18, 0.22, 0.30, 1.0],
+      "emissive": 0.0,
+      "fresnel_color": [0.3, 0.5, 0.8],
+      "fresnel_power": 3.0,
+      "blend_mode": "opaque",
+      "wireframe": false,
+      "uv_scroll": null,
+      "uv_scale": null,
+      "pbr_material": null,
+      "script": "assets/scripts/vrm_demo.lua",
+      "physics": null,
+      "point_light": null,
+      "spot_light": null,
+      "animation_player": null,
+      "procedural_rig": null
+    }
+  ]
+}

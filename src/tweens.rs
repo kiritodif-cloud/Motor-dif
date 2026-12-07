@@ -117,6 +117,12 @@ pub fn get_ui_element_prop(elem: &crate::game_ui::UiElement, prop: &str) -> Opti
             "height" | "h" => Some(*height),
             _ => None,
         },
+        crate::game_ui::UiElement::Minimap { x, y, size, .. } => match prop.to_lowercase().as_str() {
+            "x" | "offset_x" => Some(*x),
+            "y" | "offset_y" => Some(*y),
+            "size" | "width" | "height" => Some(*size),
+            _ => None,
+        },
     }
 }
 
@@ -168,6 +174,12 @@ pub fn set_ui_element_prop(elem: &mut crate::game_ui::UiElement, prop: &str, val
             "y" | "offset_y" => *y = val,
             "width" | "w" => *width = val,
             "height" | "h" => *height = val,
+            _ => {},
+        },
+        crate::game_ui::UiElement::Minimap { x, y, size, .. } => match prop.to_lowercase().as_str() {
+            "x" | "offset_x" => *x = val,
+            "y" | "offset_y" => *y = val,
+            "size" | "width" | "height" => *size = val.max(16.0),
             _ => {},
         },
     }

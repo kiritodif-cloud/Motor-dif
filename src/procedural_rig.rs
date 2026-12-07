@@ -44,6 +44,25 @@ pub struct ProceduralRig {
     pub leg_bl: Option<String>,
     #[serde(default)]
     pub leg_br: Option<String>,
+    // Optional 2-segment limbs (shoulder+elbow, hip+knee)
+    #[serde(default)]
+    pub upper_arm_l: Option<String>,
+    #[serde(default)]
+    pub forearm_l: Option<String>,
+    #[serde(default)]
+    pub upper_arm_r: Option<String>,
+    #[serde(default)]
+    pub forearm_r: Option<String>,
+    #[serde(default)]
+    pub thigh_l: Option<String>,
+    #[serde(default)]
+    pub shin_l: Option<String>,
+    #[serde(default)]
+    pub thigh_r: Option<String>,
+    #[serde(default)]
+    pub shin_r: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<(String, String, [f32; 3])>,
 
     // Locomotion & Idle Parameters
     #[serde(default = "default_walk_speed_scale")]
@@ -91,6 +110,15 @@ impl Default for ProceduralRig {
             leg_fr: None,
             leg_bl: None,
             leg_br: None,
+            upper_arm_l: None,
+            forearm_l: None,
+            upper_arm_r: None,
+            forearm_r: None,
+            thigh_l: None,
+            shin_l: None,
+            thigh_r: None,
+            shin_r: None,
+            attachments: Vec::new(),
             walk_speed_scale: default_walk_speed_scale(),
             stride_angle_deg: default_stride_angle(),
             bob_amplitude: default_bob_amplitude(),
@@ -127,6 +155,15 @@ impl ProceduralRig {
 
     pub fn clear_look_target(&mut self) {
         self.look_target = None;
+    }
+
+    pub fn attach_part(&mut self, bone_name: &str, part_entity_id: &str, offset: [f32; 3]) {
+        self.attachments.retain(|(_, pid, _)| pid != part_entity_id);
+        self.attachments.push((bone_name.to_lowercase(), part_entity_id.to_string(), offset));
+    }
+
+    pub fn detach_part(&mut self, part_entity_id: &str) {
+        self.attachments.retain(|(_, pid, _)| pid != part_entity_id);
     }
 }
 
@@ -255,6 +292,14 @@ pub fn update_procedural_rigs(world: &mut hecs::World, dt: f32) {
                 rig.leg_fr.as_ref(),
                 rig.leg_bl.as_ref(),
                 rig.leg_br.as_ref(),
+                rig.upper_arm_l.as_ref(),
+                rig.forearm_l.as_ref(),
+                rig.upper_arm_r.as_ref(),
+                rig.forearm_r.as_ref(),
+                rig.thigh_l.as_ref(),
+                rig.shin_l.as_ref(),
+                rig.thigh_r.as_ref(),
+                rig.shin_r.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -352,6 +397,46 @@ pub fn update_procedural_rigs(world: &mut hecs::World, dt: f32) {
                 if let Some((ent, mut t)) = get_base(&rig.arm_r) {
                     t.rotation.x += phase.sin() * (stride * 0.7) * walk_weight;
                     t.rotation.z -= (phase * 1.3).cos() * 0.03 * idle_weight;
+                    transform_updates.push((ent, t));
+                }
+
+                // 2b. Optional 2-segment limbs (hip+knee, shoulder+elbow)
+                if let Some((ent, mut t)) = get_base(&rig.thigh_l) {
+                    t.rotation.x += phase.sin() * stride * walk_weight;
+                    transform_updates.push((ent, t));
+                }
+                if let Some((ent, mut t)) = get_base(&rig.shin_l) {
+                    let knee = (-phase.cos()).max(0.0) * stride * 0.85 * walk_weight;
+                    t.rotation.x -= knee;
+                    transform_updates.push((ent, t));
+                }
+                if let Some((ent, mut t)) = get_base(&rig.thigh_r) {
+                    t.rotation.x -= phase.sin() * stride * walk_weight;
+                    transform_updates.push((ent, t));
+                }
+                if let Some((ent, mut t)) = get_base(&rig.shin_r) {
+                    let knee = (phase.cos()).max(0.0) * stride * 0.85 * walk_weight;
+                    t.rotation.x -= knee;
+                    transform_updates.push((ent, t));
+                }
+                if let Some((ent, mut t)) = get_base(&rig.upper_arm_l) {
+                    t.rotation.x -= phase.sin() * (stride * 0.65) * walk_weight;
+                    t.rotation.z += (phase * 1.3).cos() * 0.03 * idle_weight;
+                    transform_updates.push((ent, t));
+                }
+                if let Some((ent, mut t)) = get_base(&rig.forearm_l) {
+                    let elbow = (0.18 + (-phase.sin()).max(0.0) * 0.35) * walk_weight + 0.12 * idle_weight;
+                    t.rotation.x += elbow;
+                    transform_updates.push((ent, t));
+                }
+                if let Some((ent, mut t)) = get_base(&rig.upper_arm_r) {
+                    t.rotation.x += phase.sin() * (stride * 0.65) * walk_weight;
+                    t.rotation.z -= (phase * 1.3).cos() * 0.03 * idle_weight;
+                    transform_updates.push((ent, t));
+                }
+                if let Some((ent, mut t)) = get_base(&rig.forearm_r) {
+                    let elbow = (0.18 + (phase.sin()).max(0.0) * 0.35) * walk_weight + 0.12 * idle_weight;
+                    t.rotation.x += elbow;
                     transform_updates.push((ent, t));
                 }
 
@@ -478,6 +563,46 @@ pub fn update_procedural_rigs(world: &mut hecs::World, dt: f32) {
                 }
             }
             _ => {}
+        }
+
+        // Apply socket attachments (e.g. helmets, armor, weapons from modeler_mesh_op)
+        for (bone_name, part_id, offset) in &rig.attachments {
+            let bone_id = match bone_name.as_str() {
+                "head" => rig.head.as_deref(),
+                "torso" => rig.torso.as_deref(),
+                "arm_l" => rig.arm_l.as_deref(),
+                "arm_r" | "hand_r" => rig.arm_r.as_deref(),
+                "leg_l" => rig.leg_l.as_deref(),
+                "leg_r" => rig.leg_r.as_deref(),
+                "weapon" => rig.weapon.as_deref(),
+                "leg_fl" => rig.leg_fl.as_deref(),
+                "leg_fr" => rig.leg_fr.as_deref(),
+                "leg_bl" => rig.leg_bl.as_deref(),
+                "leg_br" => rig.leg_br.as_deref(),
+                _ => None,
+            };
+            if let (Some(bid), Some(&part_ent)) = (bone_id, id_to_entity.get(part_id)) {
+                if let Some(&bone_ent) = id_to_entity.get(bid) {
+                    let bone_t = transform_updates
+                        .iter()
+                        .rev()
+                        .find(|(e, _)| *e == bone_ent)
+                        .map(|(_, t)| *t)
+                        .or_else(|| world.get::<&Transform>(bone_ent).ok().map(|t| *t));
+                    if let (Some(bt), Ok(pt)) = (bone_t, world.get::<&Transform>(part_ent)) {
+                        let rot = glam::Mat3::from_euler(
+                            glam::EulerRot::YXZ,
+                            bt.rotation.y,
+                            bt.rotation.x,
+                            bt.rotation.z,
+                        );
+                        let mut new_pt = *pt;
+                        new_pt.position = bt.position + rot * Vec3::from(*offset);
+                        new_pt.rotation = bt.rotation;
+                        transform_updates.push((part_ent, new_pt));
+                    }
+                }
+            }
         }
 
         // Write back updated rig state (phase, speed, timers) to root entity

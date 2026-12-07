@@ -560,6 +560,7 @@ pub struct ScenePassParams<'a> {
     pub debug_line_vertices: Option<&'a [Vertex]>,
     pub show_grid: bool,
     pub view_mode: ViewMode,
+    pub vrm_pass: Option<(&'a crate::vrm::VrmRenderSystem, &'a [crate::vrm::VrmDrawItem])>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1101,6 +1102,7 @@ pub struct GpuContext {
     pub camera_buffer: wgpu::Buffer,
     pub camera_bind_group: wgpu::BindGroup,
     pub camera_bind_group_layout: wgpu::BindGroupLayout,
+    pub player_pos: [f32; 4],
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub rtt_registry: RenderTargetRegistry,
     pub default_white_texture: TextureGpu,
@@ -1114,6 +1116,7 @@ pub struct GpuContext {
     pub lights_bind_group: wgpu::BindGroup,
     pub texture_cache: HashMap<String, TextureGpu>,
     pub gltf_materials: HashMap<String, GltfMaterialTextures>,
+    pub gltf_submeshes: HashMap<String, Vec<String>>,
     pub meshes: HashMap<String, MeshGpu>,
     pub egui_renderer: egui_wgpu::Renderer,
     pub egui_winit_state: egui_winit::State,
@@ -1209,6 +1212,7 @@ struct CameraUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     fog_params: vec4<f32>,
+    player_pos: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -1308,7 +1312,41 @@ fn vs_main(
         instance.model_matrix_3,
     );
 
-    let world_pos = model_matrix * vec4<f32>(vertex.position, 1.0);
+    var world_pos = model_matrix * vec4<f32>(vertex.position, 1.0);
+    if (instance.inst_extra.y > 50.0) {
+        let side = vertex.uv.x;
+        let tip = clamp(vertex.uv.y, 0.0, 1.0);
+        let t = camera.camera_pos.w;
+        let to_cam_xz = vec3<f32>(camera.camera_pos.x - world_pos.x, 0.0, camera.camera_pos.z - world_pos.z);
+        let dist = length(to_cam_xz);
+        let to_cam = select(vec3<f32>(0.0, 0.0, 1.0), to_cam_xz / dist, dist > 0.001);
+        let right = vec3<f32>(to_cam.z, 0.0, -to_cam.x);
+
+        // Taper width to tip + expand slightly at distance for seamless carpet (UnityURP-InfiniteGrass)
+        let dist_boost = clamp((dist - 12.0) / 60.0, 0.0, 1.0) * 0.14;
+        let half_w = (0.095 + dist_boost) * (1.0 - tip * 0.88);
+        world_pos = vec4<f32>(world_pos.xyz + right * (side * half_w), 1.0);
+
+        // Multi-frequency wind sway
+        let sway_x = sin(world_pos.x * 0.42 + world_pos.z * 0.31 + t * 2.3) * 0.18
+                   + sin(world_pos.x * 1.15 - world_pos.z * 0.85 + t * 4.1) * 0.06;
+        let sway_z = cos(world_pos.z * 0.38 + world_pos.x * 0.27 + t * 2.0) * 0.13;
+        let bend = tip * tip;
+        world_pos.x += sway_x * bend;
+        world_pos.z += sway_z * bend;
+
+        // Radial physical bending away from player when walking through grass
+        let to_player = world_pos.xz - camera.player_pos.xz;
+        let p_dist = length(to_player);
+        let p_dy = abs(world_pos.y - camera.player_pos.y);
+        if (camera.player_pos.w > 0.5 && p_dist < 1.7 && p_dy < 2.2) {
+            let push_dir = select(vec2<f32>(1.0, 0.0), to_player / p_dist, p_dist > 0.001);
+            let push_amt = (1.0 - p_dist / 1.7) * 0.65 * tip;
+            world_pos.x += push_dir.x * push_amt;
+            world_pos.z += push_dir.y * push_amt;
+            world_pos.y -= push_amt * 0.25;
+        }
+    }
     let normal_mat = mat3x3<f32>(
         model_matrix[0].xyz,
         model_matrix[1].xyz,
@@ -1326,7 +1364,7 @@ fn vs_main(
     out.fresnel = instance.fresnel;
     out.uv_scroll = vec2<f32>(instance.inst_extra.y, instance.inst_extra.z);
     out.view_mode = instance.inst_extra.w;
-    out.shadow_pos = shadow_uniform.light_view_proj * world_pos;
+    out.shadow_pos = shadow_uniform.light_view_proj * vec4<f32>(world_pos.xyz + world_normal * 0.035, 1.0);
     out.pbr_params = instance.pbr_params;
     return out;
 }
@@ -1485,11 +1523,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     }
     let light_color = shadow_uniform.light_color.rgb;
     let light_intensity = max(shadow_uniform.light_color.w, 0.01);
-    let NdotL = max(dot(N, light_dir), 0.0);
+    let wrap = select(0.0, clamp(in.view_mode, 0.0, 0.95), in.view_mode > 0.001 && in.view_mode < 0.99);
+    let raw_ndotl = dot(N, light_dir);
+    let NdotL = max(raw_ndotl, 0.0);
+    let wrap_ndotl = clamp((raw_ndotl + wrap) / (1.0 + wrap), 0.0, 1.0);
+    let diff_ndotl = mix(NdotL, wrap_ndotl, step(0.001, wrap));
     let shadow_factor = fetch_shadow(in.shadow_pos, NdotL);
 
     var direct_light = vec3<f32>(0.0);
-    if (NdotL > 0.0) {
+    if (diff_ndotl > 0.0) {
         let H = normalize(light_dir + view_dir);
         let NdotV = max(dot(N, view_dir), 0.001);
         let NDF = distribution_ggx(N, H, roughness);
@@ -1499,10 +1541,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let kS = F;
         let kD = (vec3<f32>(1.0) - kS) * (1.0 - metallic);
         let numerator = NDF * G * F;
-        let denominator = 4.0 * NdotV * NdotL + 0.0001;
-        let specular = numerator / denominator;
+        let denominator = 4.0 * NdotV * max(NdotL, 0.08) + 0.0001;
+        let specular = numerator / denominator * step(0.001, NdotL);
+        let sss_tint = vec3<f32>(1.0, 0.48, 0.35) * (wrap * 0.22 * (1.0 - NdotL) * wrap_ndotl);
 
-        direct_light = (kD * albedo / PI + specular) * light_color * (light_intensity * NdotL * shadow_factor);
+        direct_light = (kD * albedo / PI * (diff_ndotl + sss_tint) + specular * NdotL) * light_color * (light_intensity * shadow_factor);
     }
 
     // 3. Dynamic Lights (Point & Spot, up to 16)
@@ -1658,6 +1701,7 @@ struct CameraUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     fog_params: vec4<f32>,
+    player_pos: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -1726,9 +1770,9 @@ pub struct PostProcessUniform {
     pub screen_width: f32,
     pub screen_height: f32,
     pub chromatic_aberration: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
-    pub _pad2: f32,
+    pub fxaa_enabled: f32,
+    pub saturation: f32,
+    pub contrast: f32,
 }
 
 impl Default for PostProcessUniform {
@@ -1743,9 +1787,9 @@ impl Default for PostProcessUniform {
             screen_width: 1280.0,
             screen_height: 720.0,
             chromatic_aberration: 0.0,
-            _pad0: 0.0,
-            _pad1: 0.0,
-            _pad2: 0.0,
+            fxaa_enabled: 1.0,
+            saturation: 1.06,
+            contrast: 1.04,
         }
     }
 }
@@ -1771,9 +1815,9 @@ struct PostProcessUniform {
     screen_width: f32,
     screen_height: f32,
     chromatic_aberration: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
+    fxaa_enabled: f32,
+    saturation: f32,
+    contrast: f32,
 };
 
 @group(0) @binding(0)
@@ -1820,6 +1864,30 @@ fn aces_filmic_saturated(color: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_post_process(in: VertexOutput) -> @location(0) vec4<f32> {
     var base_color = textureSample(hdr_texture, hdr_sampler, in.uv).rgb;
+
+    // Fast FXAA Luma Edge Anti-Aliasing (iGPU-friendly)
+    if (pp.fxaa_enabled > 0.5) {
+        let px = vec2<f32>(1.0 / max(pp.screen_width, 1.0), 1.0 / max(pp.screen_height, 1.0));
+        let luma_w = vec3<f32>(0.299, 0.587, 0.114);
+        let c_n = textureSample(hdr_texture, hdr_sampler, in.uv + vec2<f32>(0.0, -px.y)).rgb;
+        let c_s = textureSample(hdr_texture, hdr_sampler, in.uv + vec2<f32>(0.0, px.y)).rgb;
+        let c_w = textureSample(hdr_texture, hdr_sampler, in.uv + vec2<f32>(-px.x, 0.0)).rgb;
+        let c_e = textureSample(hdr_texture, hdr_sampler, in.uv + vec2<f32>(px.x, 0.0)).rgb;
+        let l_c = dot(base_color, luma_w);
+        let l_n = dot(c_n, luma_w);
+        let l_s = dot(c_s, luma_w);
+        let l_w = dot(c_w, luma_w);
+        let l_e = dot(c_e, luma_w);
+        let l_min = min(l_c, min(min(l_n, l_s), min(l_w, l_e)));
+        let l_max = max(l_c, max(max(l_n, l_s), max(l_w, l_e)));
+        let l_range = l_max - l_min;
+        if (l_range > max(0.0312, l_max * 0.125)) {
+            let dir = normalize(vec2<f32>(-(l_n - l_s), l_e - l_w) + vec2<f32>(1e-5, 1e-5));
+            let s1 = textureSample(hdr_texture, hdr_sampler, in.uv + dir * px * 0.5).rgb;
+            let s2 = textureSample(hdr_texture, hdr_sampler, in.uv - dir * px * 0.5).rgb;
+            base_color = mix(base_color, 0.5 * (s1 + s2), 0.65);
+        }
+    }
 
     // Dynamic Chromatic Aberration
     if (pp.chromatic_aberration > 0.0) {
@@ -1871,6 +1939,12 @@ fn fs_post_process(in: VertexOutput) -> @location(0) vec4<f32> {
     // ACES Filmic Tone Mapping with Emissive Saturation Preservation
     final_color = aces_filmic_saturated(final_color);
 
+    // Subtle Color Grading (Contrast + Saturation)
+    let c_val = max(pp.contrast, 0.5);
+    final_color = clamp((final_color - vec3<f32>(0.5)) * c_val + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma_cg = dot(final_color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    final_color = clamp(mix(vec3<f32>(luma_cg), final_color, max(pp.saturation, 0.0)), vec3<f32>(0.0), vec3<f32>(1.0));
+
     // Subtle Vignette
     if (pp.vignette_intensity > 0.0) {
         let dist = distance(in.uv, vec2<f32>(0.5, 0.5));
@@ -1893,6 +1967,7 @@ struct CameraUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     fog_params: vec4<f32>,
+    player_pos: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -2857,6 +2932,7 @@ impl GpuContext {
             camera_buffer,
             camera_bind_group,
             camera_bind_group_layout,
+            player_pos: [0.0, -1000.0, 0.0, 0.0],
             texture_bind_group_layout,
             rtt_registry: RenderTargetRegistry::new(),
             default_white_texture,
@@ -2870,6 +2946,7 @@ impl GpuContext {
             lights_bind_group,
             texture_cache: HashMap::new(),
             gltf_materials: HashMap::new(),
+            gltf_submeshes: HashMap::new(),
             meshes,
             egui_renderer,
             egui_winit_state,
@@ -3260,8 +3337,8 @@ impl GpuContext {
                 self.meshes
                     .insert("pickaxe".to_string(), create_pickaxe_mesh(&self.device));
             }
-            _ => match load_gltf_mesh_with_textures(mesh_id, &self.device) {
-                Ok((mesh, embedded_images, gltf_mat)) => {
+            _ => match load_glb_mesh_multi(mesh_id, &self.device) {
+                Ok((mesh, embedded_images, gltf_mat, sub_parts)) => {
                     for (key, width, height, rgba) in embedded_images {
                         if !self.texture_cache.contains_key(&key) {
                             if let Ok(tex) = TextureGpu::from_rgba_pbr(
@@ -3282,6 +3359,18 @@ impl GpuContext {
                     }
                     if let Some(mat) = gltf_mat {
                         self.gltf_materials.insert(mesh_id.to_string(), mat);
+                    }
+                    if sub_parts.len() > 1 {
+                        let mut keys = Vec::with_capacity(sub_parts.len());
+                        for (si, (sub_mesh, sub_mat)) in sub_parts.into_iter().enumerate() {
+                            let sk = format!("{}#sub{}", mesh_id, si);
+                            if let Some(m) = sub_mat {
+                                self.gltf_materials.insert(sk.clone(), m);
+                            }
+                            self.meshes.insert(sk.clone(), sub_mesh);
+                            keys.push(sk);
+                        }
+                        self.gltf_submeshes.insert(mesh_id.to_string(), keys);
                     }
                     self.meshes.insert(mesh_id.to_string(), mesh);
                 }
@@ -3397,6 +3486,7 @@ impl GpuContext {
     pub fn update_camera_with_time(&mut self, camera: &Camera, time: f32) {
         let mut uniform = CameraUniform::new();
         uniform.update_with_time(camera, time);
+        uniform.player_pos = self.player_pos;
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&[uniform]));
     }
@@ -3467,6 +3557,7 @@ impl GpuContext {
             sun_intensity,
             stars_visibility,
         );
+        uniform.player_pos = self.player_pos;
         self.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&[uniform]));
     }
@@ -3611,6 +3702,18 @@ impl GpuContext {
                     render_pass.draw_indexed(0..mesh_gpu.num_indices, 0, 0..instances.len() as u32);
                 }
             }
+        }
+
+        // 1d. Render VRM Avatars (MToon 2-stage: Main + Outline + GPU Morph Targets)
+        if let Some((vrm_sys, vrm_draws)) = params.vrm_pass {
+            vrm_sys.render_draws(
+                &mut render_pass,
+                &self.device,
+                params.camera_bind_group,
+                &self.lights_bind_group,
+                &self.default_white_texture.bind_group,
+                vrm_draws,
+            );
         }
 
         // 2. Render Instanced Particles
@@ -5361,6 +5464,142 @@ fn gltf_image_to_rgba8(img: &gltf::image::Data) -> Vec<u8> {
     }
 }
 
+pub fn load_glb_mesh_multi(
+    path: impl AsRef<Path>,
+    device: &wgpu::Device,
+) -> Result<
+    (
+        MeshGpu,
+        Vec<(String, u32, u32, Vec<u8>)>,
+        Option<GltfMaterialTextures>,
+        Vec<(MeshGpu, Option<GltfMaterialTextures>)>,
+    ),
+    String,
+> {
+    let p = path.as_ref();
+    let (document, buffers, images) = gltf::import(p)
+        .map_err(|e| format!("Failed to import glTF model '{}': {}", p.display(), e))?;
+
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut first_mat: Option<GltfMaterialTextures> = None;
+    let mut sub_parts: Vec<(MeshGpu, Option<GltfMaterialTextures>)> = Vec::new();
+
+    for mesh in document.meshes() {
+        for primitive in mesh.primitives() {
+            let mat = primitive.material();
+            let pbr = mat.pbr_metallic_roughness();
+            let diffuse = pbr.base_color_texture().map(|t| gltf_embedded_tex_key(p, t.texture().source().index()));
+            let metallic_roughness = pbr.metallic_roughness_texture().map(|t| gltf_embedded_tex_key(p, t.texture().source().index()));
+            let normal = mat.normal_texture().map(|t| gltf_embedded_tex_key(p, t.texture().source().index()));
+            let emissive = mat.emissive_texture().map(|t| gltf_embedded_tex_key(p, t.texture().source().index()));
+            let prim_mat = GltfMaterialTextures {
+                diffuse,
+                normal,
+                metallic_roughness,
+                emissive,
+                metallic: pbr.metallic_factor(),
+                roughness: pbr.roughness_factor(),
+            };
+            if first_mat.is_none()
+                && (prim_mat.diffuse.is_some()
+                    || prim_mat.normal.is_some()
+                    || prim_mat.metallic_roughness.is_some()
+                    || prim_mat.emissive.is_some())
+            {
+                first_mat = Some(prim_mat.clone());
+            }
+            let reader = primitive.reader(|buffer| Some(&buffers[buffer.index()]));
+
+            let positions: Vec<[f32; 3]> = if let Some(iter) = reader.read_positions() {
+                iter.collect()
+            } else {
+                continue;
+            };
+            let normals: Vec<[f32; 3]> = if let Some(iter) = reader.read_normals() {
+                iter.collect()
+            } else {
+                vec![[0.0, 1.0, 0.0]; positions.len()]
+            };
+            let tex_coords: Vec<[f32; 2]> = if let Some(iter) = reader.read_tex_coords(0) {
+                iter.into_f32().collect()
+            } else {
+                vec![[0.0, 0.0]; positions.len()]
+            };
+            let colors: Vec<[f32; 4]> = if let Some(iter) = reader.read_colors(0) {
+                iter.into_rgba_f32().collect()
+            } else {
+                vec![[1.0, 1.0, 1.0, 1.0]; positions.len()]
+            };
+
+            let mut sub_verts = Vec::with_capacity(positions.len());
+            let mut sub_indices = Vec::new();
+            let base_vertex = vertices.len() as u32;
+            for i in 0..positions.len() {
+                let v = Vertex {
+                    position: positions[i],
+                    normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                    uv: tex_coords.get(i).copied().unwrap_or([0.0, 0.0]),
+                    color: colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]),
+                };
+                vertices.push(v);
+                sub_verts.push(v);
+            }
+            if let Some(index_reader) = reader.read_indices() {
+                for idx in index_reader.into_u32() {
+                    indices.push(base_vertex + idx);
+                    sub_indices.push(idx);
+                }
+            } else {
+                for i in 0..positions.len() as u32 {
+                    indices.push(base_vertex + i);
+                    sub_indices.push(i);
+                }
+            }
+            if !sub_verts.is_empty() && !sub_indices.is_empty() {
+                let svb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("{} Sub Vertex", p.display())),
+                    contents: bytemuck::cast_slice(&sub_verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let sib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&format!("{} Sub Index", p.display())),
+                    contents: bytemuck::cast_slice(&sub_indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                sub_parts.push((MeshGpu { vertex_buffer: svb, index_buffer: sib, num_indices: sub_indices.len() as u32, index_format: wgpu::IndexFormat::Uint32 }, Some(prim_mat)));
+            }
+        }
+    }
+
+    if vertices.is_empty() || indices.is_empty() {
+        return Err(format!("glTF model '{}' contains no vertices or indices", p.display()));
+    }
+    let mut embedded_images = Vec::with_capacity(images.len());
+    for (idx, img) in images.iter().enumerate() {
+        let key = gltf_embedded_tex_key(p, idx);
+        let rgba = gltf_image_to_rgba8(img);
+        embedded_images.push((key, img.width.max(1), img.height.max(1), rgba));
+    }
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("{} Vertex Buffer", p.display())),
+        contents: bytemuck::cast_slice(&vertices),
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(&format!("{} Index Buffer", p.display())),
+        contents: bytemuck::cast_slice(&indices),
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Ok((
+        MeshGpu { vertex_buffer, index_buffer, num_indices: indices.len() as u32, index_format: wgpu::IndexFormat::Uint32 },
+        embedded_images,
+        first_mat,
+        sub_parts,
+    ))
+}
+
+#[allow(dead_code)]
 pub fn load_gltf_mesh_with_textures(
     path: impl AsRef<Path>,
     device: &wgpu::Device,
@@ -5747,7 +5986,7 @@ mod tests {
         assert_eq!(size_of::<PostProcessUniform>() % 16, 0);
         assert_eq!(size_of::<ShadowUniform>(), 96);
         assert_eq!(size_of::<ShadowUniform>() % 16, 0);
-        assert_eq!(size_of::<CameraUniform>(), 240);
+        assert_eq!(size_of::<CameraUniform>(), 256);
         assert_eq!(size_of::<CameraUniform>() % 16, 0);
     }
 

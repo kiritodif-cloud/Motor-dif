@@ -142,6 +142,21 @@ pub struct LuaEngineContext {
     pub debug_lines: Arc<Mutex<Vec<DebugLine3D>>>,
     pub debug_rings: Arc<Mutex<Vec<DebugRing3D>>>,
     pub world_labels: Arc<RwLock<HashMap<String, WorldLabel>>>,
+    pub world_texts: Arc<RwLock<HashMap<String, WorldTextItem>>>,
+    pub rtt_effects: Arc<RwLock<HashMap<String, (String, f32)>>>,
+    pub pending_net_proximity_audio: Arc<Mutex<Vec<crate::net::ProximityAudioMsg>>>,
+    pub blob_shadows: Arc<RwLock<HashMap<String, BlobShadowItem>>>,
+    pub decals: Arc<Mutex<Vec<DecalItem>>>,
+    pub pending_cam_spline: Arc<Mutex<Option<CamSplineCmd>>>,
+    pub interact_prompts: Arc<RwLock<HashMap<String, InteractPromptItem>>>,
+    pub objectives: Arc<RwLock<Vec<ObjectiveItem>>>,
+    pub debug_draw_nav: Arc<std::sync::atomic::AtomicBool>,
+    pub inventory: Arc<RwLock<HashMap<String, u32>>>,
+    pub active_dialogue: Arc<RwLock<Option<DialogueState>>>,
+    pub pending_dialogue_choices: Arc<Mutex<Vec<String>>>,
+    pub entity_poses: Arc<RwLock<HashMap<String, ([f32; 3], [f32; 3])>>>,
+    pub entity_health: Arc<RwLock<HashMap<String, (f32, f32)>>>,
+    pub pending_cam_fov: Arc<Mutex<Option<(f32, f32)>>>,
     pub floating_texts: Arc<Mutex<Vec<FloatingText>>>,
     pub pending_environment: Arc<Mutex<Option<crate::assets::EnvironmentDef>>>,
     pub environment_settings: Arc<RwLock<crate::assets::EnvironmentDef>>,
@@ -166,6 +181,7 @@ pub struct LuaEngineContext {
     pub pointer_locked: Arc<std::sync::atomic::AtomicBool>,
     pub pointer_lock_command: Arc<std::sync::atomic::AtomicI32>,
     pub active_voxel_world: Arc<RwLock<Option<crate::voxel_forge::VoxelWorld>>>,
+    pub active_smooth_world: Arc<RwLock<Option<crate::smooth_voxel::SmoothVoxelWorld>>>,
     pub time_of_day: Arc<RwLock<Option<f32>>>,
     pub active_viewmodel: Arc<RwLock<Option<ViewModelDef>>>,
     pub pending_viewmodel_action: Arc<Mutex<Option<(String, f32)>>>,
@@ -185,6 +201,7 @@ pub struct LuaEngineContext {
     pub pending_rtt_frozen: Arc<Mutex<Vec<(String, bool)>>>,
     pub pending_net_commands: Arc<Mutex<Vec<NetCommand>>>,
     pub net_state: Arc<RwLock<NetState>>,
+    pub vrm_state: crate::vrm::lua_bindings::VrmLuaState,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +270,76 @@ pub enum RigCommand {
         entity_id: String,
         strength: f32,
     },
+    AttachPart {
+        entity_id: String,
+        bone_name: String,
+        part_entity_id: String,
+        offset: [f32; 3],
+    },
+    DetachPart {
+        entity_id: String,
+        part_entity_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct WorldTextItem {
+    pub id: String,
+    pub text: String,
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+    pub size: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlobShadowItem {
+    pub id: String,
+    pub entity_id: String,
+    pub radius: f32,
+    pub opacity: f32,
+    pub ground_y: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecalItem {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub size: f32,
+    pub color: [f32; 4],
+    pub remaining: f32,
+}
+
+#[derive(Debug, Clone)]
+pub enum CamSplineCmd {
+    Play {
+        points: Vec<[f32; 3]>,
+        targets: Vec<[f32; 3]>,
+        duration: f32,
+        loop_spline: bool,
+    },
+    Stop,
+}
+
+#[derive(Debug, Clone)]
+pub struct InteractPromptItem {
+    pub id: String,
+    pub key_hint: String,
+    pub text: String,
+    pub position: [f32; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct ObjectiveItem {
+    pub id: String,
+    pub title: String,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DialogueState {
+    pub speaker: String,
+    pub text: String,
+    pub options: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -443,6 +530,21 @@ impl LuaEngineContext {
             debug_lines: Arc::new(Mutex::new(Vec::new())),
             debug_rings: Arc::new(Mutex::new(Vec::new())),
             world_labels: Arc::new(RwLock::new(HashMap::new())),
+            world_texts: Arc::new(RwLock::new(HashMap::new())),
+            rtt_effects: Arc::new(RwLock::new(HashMap::new())),
+            pending_net_proximity_audio: Arc::new(Mutex::new(Vec::new())),
+            blob_shadows: Arc::new(RwLock::new(HashMap::new())),
+            decals: Arc::new(Mutex::new(Vec::new())),
+            pending_cam_spline: Arc::new(Mutex::new(None)),
+            interact_prompts: Arc::new(RwLock::new(HashMap::new())),
+            objectives: Arc::new(RwLock::new(Vec::new())),
+            debug_draw_nav: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inventory: Arc::new(RwLock::new(HashMap::new())),
+            active_dialogue: Arc::new(RwLock::new(None)),
+            pending_dialogue_choices: Arc::new(Mutex::new(Vec::new())),
+            entity_poses: Arc::new(RwLock::new(HashMap::new())),
+            entity_health: Arc::new(RwLock::new(HashMap::new())),
+            pending_cam_fov: Arc::new(Mutex::new(None)),
             floating_texts: Arc::new(Mutex::new(Vec::new())),
             pending_environment: Arc::new(Mutex::new(None)),
             environment_settings: Arc::new(RwLock::new(crate::assets::EnvironmentDef::default())),
@@ -472,6 +574,7 @@ impl LuaEngineContext {
             pending_rtt_frozen: Arc::new(Mutex::new(Vec::new())),
             pending_net_commands: Arc::new(Mutex::new(Vec::new())),
             net_state: Arc::new(RwLock::new(NetState::default())),
+            vrm_state: crate::vrm::lua_bindings::VrmLuaState::new(),
             active_camera: Arc::new(RwLock::new(crate::camera::Camera::new_3d(glam::Vec3::new(0.0, 3.5, 9.0), glam::Vec3::ZERO, 16.0 / 9.0))),
             nav_grid: Arc::new(RwLock::new(crate::nav::NavGrid::new(1.0, 20.0))),
             pending_nav_bake: Arc::new(Mutex::new(None)),
@@ -481,6 +584,7 @@ impl LuaEngineContext {
             pointer_locked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pointer_lock_command: Arc::new(std::sync::atomic::AtomicI32::new(0)),
             active_voxel_world: Arc::new(RwLock::new(None)),
+            active_smooth_world: Arc::new(RwLock::new(None)),
             time_of_day: Arc::new(RwLock::new(None)),
             active_viewmodel: Arc::new(RwLock::new(None)),
             pending_viewmodel_action: Arc::new(Mutex::new(None)),
@@ -512,6 +616,49 @@ impl LuaEngineContext {
         }
         if let Ok(mut labels) = self.world_labels.write() {
             labels.clear();
+        }
+        if let Ok(mut wtexts) = self.world_texts.write() {
+            wtexts.clear();
+        }
+        if let Ok(mut reff) = self.rtt_effects.write() {
+            reff.clear();
+        }
+        if let Ok(mut pa) = self.pending_net_proximity_audio.lock() {
+            pa.clear();
+        }
+        if let Ok(mut bs) = self.blob_shadows.write() {
+            bs.clear();
+        }
+        if let Ok(mut dc) = self.decals.lock() {
+            dc.clear();
+        }
+        if let Ok(mut cs) = self.pending_cam_spline.lock() {
+            *cs = Some(CamSplineCmd::Stop);
+        }
+        if let Ok(mut ip) = self.interact_prompts.write() {
+            ip.clear();
+        }
+        if let Ok(mut obj) = self.objectives.write() {
+            obj.clear();
+        }
+        self.debug_draw_nav.store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut inv) = self.inventory.write() {
+            inv.clear();
+        }
+        if let Ok(mut dlg) = self.active_dialogue.write() {
+            *dlg = None;
+        }
+        if let Ok(mut dc) = self.pending_dialogue_choices.lock() {
+            dc.clear();
+        }
+        if let Ok(mut ep) = self.entity_poses.write() {
+            ep.clear();
+        }
+        if let Ok(mut eh) = self.entity_health.write() {
+            eh.clear();
+        }
+        if let Ok(mut cf) = self.pending_cam_fov.lock() {
+            *cf = None;
         }
         if let Ok(mut ft) = self.floating_texts.lock() {
             ft.clear();
@@ -562,6 +709,7 @@ impl ScriptComponent {
 
     pub fn init_from_source(&mut self, ctx: LuaEngineContext, code: &str) -> Result<(), String> {
         let lua = mlua::Lua::new();
+        crate::vrm::lua_bindings::register_vrm_lua_api(&lua, &ctx.vrm_state)?;
 
         // 1. is_key_down(key)
         let keys_ref = ctx.pressed_keys.clone();
@@ -891,13 +1039,43 @@ impl ScriptComponent {
         let audio_int = ctx.audio.clone();
         let set_music_intensity = lua
             .create_function(move |_, intensity: f32| {
-                if let Ok(audio) = audio_int.lock() {
+                if let Ok(mut audio) = audio_int.lock() {
                     audio.set_music_intensity(intensity);
                 }
                 Ok(true)
             })
             .map_err(|e| format!("Failed to register set_music_intensity: {}", e))?;
         lua.globals().set("set_music_intensity", set_music_intensity).map_err(|e| e.to_string())?;
+
+        // 10h. play_dynamic_music(track_name, fade_sec?)
+        let audio_dyn_play = ctx.audio.clone();
+        let play_dynamic_music = lua
+            .create_function(move |_, (track_name, fade_sec): (String, Option<f32>)| {
+                let fade = fade_sec.unwrap_or(1.0);
+                if let Ok(mut audio) = audio_dyn_play.lock() {
+                    match audio.play_dynamic_music(&track_name, fade) {
+                        Ok(()) => Ok((true, String::new())),
+                        Err(e) => Ok((false, e)),
+                    }
+                } else {
+                    Ok((false, "Audio lock unavailable".to_string()))
+                }
+            })
+            .map_err(|e| format!("Failed to register play_dynamic_music: {}", e))?;
+        lua.globals().set("play_dynamic_music", play_dynamic_music).map_err(|e| e.to_string())?;
+
+        // 10i. stop_dynamic_music(fade_sec?)
+        let audio_dyn_stop = ctx.audio.clone();
+        let stop_dynamic_music = lua
+            .create_function(move |_, fade_sec: Option<f32>| {
+                let fade = fade_sec.unwrap_or(0.5);
+                if let Ok(mut audio) = audio_dyn_stop.lock() {
+                    audio.stop_dynamic_music(fade);
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register stop_dynamic_music: {}", e))?;
+        lua.globals().set("stop_dynamic_music", stop_dynamic_music).map_err(|e| e.to_string())?;
 
         // 10h. bake_music(preset_or_json, output_wav_path)
         let bake_music = lua
@@ -1825,6 +2003,616 @@ impl ScriptComponent {
             )
             .map_err(|e| format!("Failed to register set_world_label: {}", e))?;
         lua.globals().set("set_world_label", set_world_label).map_err(|e| e.to_string())?;
+
+        // 31b. set_world_text(id, text, x, y, z, [r, g, b, a], [size])
+        let wt_ref = ctx.world_texts.clone();
+        let set_world_text = lua
+            .create_function(
+                move |_,
+                      (id, text, x, y, z, r, g, b, a, size): (
+                    String,
+                    String,
+                    f32,
+                    f32,
+                    f32,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                    Option<f32>,
+                )| {
+                    if let Ok(mut wtexts) = wt_ref.write() {
+                        wtexts.insert(
+                            id.clone(),
+                            WorldTextItem {
+                                id,
+                                text,
+                                position: [x, y, z],
+                                color: [
+                                    r.unwrap_or(1.0),
+                                    g.unwrap_or(1.0),
+                                    b.unwrap_or(1.0),
+                                    a.unwrap_or(1.0),
+                                ],
+                                size: size.unwrap_or(16.0).clamp(8.0, 64.0),
+                            },
+                        );
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| format!("Failed to register set_world_text: {}", e))?;
+        lua.globals().set("set_world_text", set_world_text).map_err(|e| e.to_string())?;
+
+        let wt_rem_ref = ctx.world_texts.clone();
+        let remove_world_text = lua
+            .create_function(move |_, id: String| {
+                if let Ok(mut wtexts) = wt_rem_ref.write() {
+                    wtexts.remove(&id);
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register remove_world_text: {}", e))?;
+        lua.globals().set("remove_world_text", remove_world_text).map_err(|e| e.to_string())?;
+
+        let wt_clr_ref = ctx.world_texts.clone();
+        let clear_world_texts = lua
+            .create_function(move |_, ()| {
+                if let Ok(mut wtexts) = wt_clr_ref.write() {
+                    wtexts.clear();
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register clear_world_texts: {}", e))?;
+        lua.globals().set("clear_world_texts", clear_world_texts).map_err(|e| e.to_string())?;
+
+        // 31c. rtt_set_effect(target_id, effect, [strength])
+        let rtt_eff_ref = ctx.rtt_effects.clone();
+        let rtt_set_effect = lua
+            .create_function(move |_, (target_id, effect, strength): (String, String, Option<f32>)| {
+                if let Ok(mut map) = rtt_eff_ref.write() {
+                    let eff = effect.trim().to_lowercase();
+                    if eff == "none" || eff.is_empty() {
+                        map.remove(&target_id);
+                    } else {
+                        map.insert(target_id, (eff, strength.unwrap_or(0.8).clamp(0.0, 1.0)));
+                    }
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register rtt_set_effect: {}", e))?;
+        lua.globals().set("rtt_set_effect", rtt_set_effect).map_err(|e| e.to_string())?;
+
+        // 31d. net_send_proximity_audio(x, y, z, max_dist, sound_or_tone, [freq], [dur], [vol])
+        let net_pa_ref = ctx.pending_net_proximity_audio.clone();
+        let net_send_proximity_audio = lua
+            .create_function(
+                move |_, (x, y, z, max_dist, sound_or_tone, freq, dur, vol): (f32, f32, f32, f32, String, Option<f32>, Option<f32>, Option<f32>)| {
+                    if let Ok(mut q) = net_pa_ref.lock() {
+                        q.push(crate::net::ProximityAudioMsg {
+                            pos: [x, y, z],
+                            max_dist: max_dist.max(0.5),
+                            sound_or_tone,
+                            freq: freq.unwrap_or(440.0),
+                            dur: dur.unwrap_or(0.25),
+                            vol: vol.unwrap_or(1.0).clamp(0.0, 1.0),
+                        });
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| format!("Failed to register net_send_proximity_audio: {}", e))?;
+        lua.globals().set("net_send_proximity_audio", net_send_proximity_audio).map_err(|e| e.to_string())?;
+
+        // 31e. set_blob_shadow(id, entity_id, [radius], [opacity], [ground_y]) & remove_blob_shadow(id)
+        let bs_ref = ctx.blob_shadows.clone();
+        let set_blob_shadow = lua
+            .create_function(
+                move |_, (id, entity_id, radius, opacity, ground_y): (String, String, Option<f32>, Option<f32>, Option<f32>)| {
+                    if let Ok(mut map) = bs_ref.write() {
+                        map.insert(
+                            id.clone(),
+                            BlobShadowItem {
+                                id,
+                                entity_id,
+                                radius: radius.unwrap_or(0.6).max(0.05),
+                                opacity: opacity.unwrap_or(0.45).clamp(0.0, 1.0),
+                                ground_y: ground_y.unwrap_or(0.0),
+                            },
+                        );
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| format!("Failed to register set_blob_shadow: {}", e))?;
+        lua.globals().set("set_blob_shadow", set_blob_shadow).map_err(|e| e.to_string())?;
+
+        let bs_rem_ref = ctx.blob_shadows.clone();
+        let remove_blob_shadow = lua
+            .create_function(move |_, id: String| {
+                if let Ok(mut map) = bs_rem_ref.write() {
+                    map.remove(&id);
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register remove_blob_shadow: {}", e))?;
+        lua.globals().set("remove_blob_shadow", remove_blob_shadow).map_err(|e| e.to_string())?;
+
+        // 31f. spawn_decal(x, y, z, nx, ny, nz, size, [r, g, b, a], [lifetime])
+        let dec_ref = ctx.decals.clone();
+        let spawn_decal = lua
+            .create_function(
+                move |_, (x, y, z, nx, ny, nz, size, r, g, b, a, lifetime): (f32, f32, f32, f32, f32, f32, f32, Option<f32>, Option<f32>, Option<f32>, Option<f32>, Option<f32>)| {
+                    if let Ok(mut list) = dec_ref.lock() {
+                        if list.len() >= 256 {
+                            list.remove(0);
+                        }
+                        list.push(DecalItem {
+                            position: [x, y, z],
+                            normal: [nx, ny, nz],
+                            size: size.max(0.05),
+                            color: [r.unwrap_or(0.1), g.unwrap_or(0.1), b.unwrap_or(0.1), a.unwrap_or(0.85)],
+                            remaining: lifetime.unwrap_or(15.0).max(0.1),
+                        });
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| format!("Failed to register spawn_decal: {}", e))?;
+        lua.globals().set("spawn_decal", spawn_decal).map_err(|e| e.to_string())?;
+
+        // 31g. cam_spline_play(points_tbl, targets_tbl, duration, [loop_bool]) & cam_spline_stop()
+        let cs_play_ref = ctx.pending_cam_spline.clone();
+        let cam_spline_play = lua
+            .create_function(move |_, (pts_tbl, tgts_tbl, duration, loop_bool): (mlua::Table, mlua::Table, f32, Option<bool>)| {
+                let mut points = Vec::new();
+                for pair in pts_tbl.sequence_values::<mlua::Table>() {
+                    if let Ok(t) = pair {
+                        let x: f32 = t.get(1).unwrap_or(0.0);
+                        let y: f32 = t.get(2).unwrap_or(0.0);
+                        let z: f32 = t.get(3).unwrap_or(0.0);
+                        points.push([x, y, z]);
+                    }
+                }
+                let mut targets = Vec::new();
+                for pair in tgts_tbl.sequence_values::<mlua::Table>() {
+                    if let Ok(t) = pair {
+                        let x: f32 = t.get(1).unwrap_or(0.0);
+                        let y: f32 = t.get(2).unwrap_or(0.0);
+                        let z: f32 = t.get(3).unwrap_or(0.0);
+                        targets.push([x, y, z]);
+                    }
+                }
+                if let Ok(mut cmd) = cs_play_ref.lock() {
+                    *cmd = Some(CamSplineCmd::Play {
+                        points,
+                        targets,
+                        duration: duration.max(0.1),
+                        loop_spline: loop_bool.unwrap_or(false),
+                    });
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register cam_spline_play: {}", e))?;
+        lua.globals().set("cam_spline_play", cam_spline_play).map_err(|e| e.to_string())?;
+
+        let cs_stop_ref = ctx.pending_cam_spline.clone();
+        let cam_spline_stop = lua
+            .create_function(move |_, ()| {
+                if let Ok(mut cmd) = cs_stop_ref.lock() {
+                    *cmd = Some(CamSplineCmd::Stop);
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register cam_spline_stop: {}", e))?;
+        lua.globals().set("cam_spline_stop", cam_spline_stop).map_err(|e| e.to_string())?;
+
+        // 31h. set_interact_prompt(id, key_hint, text, x, y, z), clear_interact_prompt(id), set_objective(id, title, [completed]), clear_objectives()
+        let ip_ref = ctx.interact_prompts.clone();
+        let set_interact_prompt = lua
+            .create_function(move |_, (id, key_hint, text, x, y, z): (String, String, String, f32, f32, f32)| {
+                if let Ok(mut map) = ip_ref.write() {
+                    map.insert(id.clone(), InteractPromptItem { id, key_hint, text, position: [x, y, z] });
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register set_interact_prompt: {}", e))?;
+        lua.globals().set("set_interact_prompt", set_interact_prompt).map_err(|e| e.to_string())?;
+
+        let ip_clr_ref = ctx.interact_prompts.clone();
+        let clear_interact_prompt = lua
+            .create_function(move |_, id: String| {
+                if let Ok(mut map) = ip_clr_ref.write() {
+                    map.remove(&id);
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register clear_interact_prompt: {}", e))?;
+        lua.globals().set("clear_interact_prompt", clear_interact_prompt).map_err(|e| e.to_string())?;
+
+        let obj_ref = ctx.objectives.clone();
+        let set_objective = lua
+            .create_function(move |_, (id, title, completed): (String, String, Option<bool>)| {
+                if let Ok(mut list) = obj_ref.write() {
+                    let done = completed.unwrap_or(false);
+                    if let Some(item) = list.iter_mut().find(|o| o.id == id) {
+                        item.title = title;
+                        item.completed = done;
+                    } else {
+                        list.push(ObjectiveItem { id, title, completed: done });
+                    }
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register set_objective: {}", e))?;
+        lua.globals().set("set_objective", set_objective).map_err(|e| e.to_string())?;
+
+        let obj_clr_ref = ctx.objectives.clone();
+        let clear_objectives = lua
+            .create_function(move |_, ()| {
+                if let Ok(mut list) = obj_clr_ref.write() {
+                    list.clear();
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register clear_objectives: {}", e))?;
+        lua.globals().set("clear_objectives", clear_objectives).map_err(|e| e.to_string())?;
+
+        // 31i. debug_draw_nav(enabled)
+        let dnav_ref = ctx.debug_draw_nav.clone();
+        let debug_draw_nav = lua
+            .create_function(move |_, enabled: bool| {
+                dnav_ref.store(enabled, std::sync::atomic::Ordering::Relaxed);
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register debug_draw_nav: {}", e))?;
+        lua.globals().set("debug_draw_nav", debug_draw_nav).map_err(|e| e.to_string())?;
+
+        // 31j. generate_sfx(name, preset, [seed])
+        let generate_sfx = lua
+            .create_function(move |_, (name, preset, seed): (String, String, Option<u32>)| {
+                match crate::sfx_gen::generate_sfx_wav(&name, &preset, seed.unwrap_or(42)) {
+                    Ok(res) => Ok((true, res.path)),
+                    Err(e) => Ok((false, e)),
+                }
+            })
+            .map_err(|e| format!("Failed to register generate_sfx: {}", e))?;
+        lua.globals().set("generate_sfx", generate_sfx).map_err(|e| e.to_string())?;
+
+        // 31k. Inventory API: inv_add, inv_remove, inv_has, inv_count, inv_list, inv_clear
+        let inv_add_ref = ctx.inventory.clone();
+        let inv_add = lua
+            .create_function(move |_, (item, qty): (String, Option<u32>)| {
+                if let Ok(mut inv) = inv_add_ref.write() {
+                    *inv.entry(item).or_insert(0) += qty.unwrap_or(1);
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register inv_add: {}", e))?;
+        lua.globals().set("inv_add", inv_add).map_err(|e| e.to_string())?;
+
+        let inv_rem_ref = ctx.inventory.clone();
+        let inv_remove = lua
+            .create_function(move |_, (item, qty): (String, Option<u32>)| {
+                let q = qty.unwrap_or(1);
+                if let Ok(mut inv) = inv_rem_ref.write() {
+                    if let Some(cur) = inv.get_mut(&item) {
+                        if *cur >= q {
+                            *cur -= q;
+                            if *cur == 0 {
+                                inv.remove(&item);
+                            }
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            })
+            .map_err(|e| format!("Failed to register inv_remove: {}", e))?;
+        lua.globals().set("inv_remove", inv_remove).map_err(|e| e.to_string())?;
+
+        let inv_has_ref = ctx.inventory.clone();
+        let inv_has = lua
+            .create_function(move |_, (item, qty): (String, Option<u32>)| {
+                let q = qty.unwrap_or(1);
+                if let Ok(inv) = inv_has_ref.read() {
+                    return Ok(inv.get(&item).copied().unwrap_or(0) >= q);
+                }
+                Ok(false)
+            })
+            .map_err(|e| format!("Failed to register inv_has: {}", e))?;
+        lua.globals().set("inv_has", inv_has).map_err(|e| e.to_string())?;
+
+        let inv_cnt_ref = ctx.inventory.clone();
+        let inv_count = lua
+            .create_function(move |_, item: String| {
+                if let Ok(inv) = inv_cnt_ref.read() {
+                    return Ok(inv.get(&item).copied().unwrap_or(0));
+                }
+                Ok(0)
+            })
+            .map_err(|e| format!("Failed to register inv_count: {}", e))?;
+        lua.globals().set("inv_count", inv_count).map_err(|e| e.to_string())?;
+
+        let inv_lst_ref = ctx.inventory.clone();
+        let inv_list = lua
+            .create_function(move |lua, ()| {
+                let tbl = lua.create_table()?;
+                if let Ok(inv) = inv_lst_ref.read() {
+                    for (k, &v) in inv.iter() {
+                        tbl.set(k.as_str(), v)?;
+                    }
+                }
+                Ok(tbl)
+            })
+            .map_err(|e| format!("Failed to register inv_list: {}", e))?;
+        lua.globals().set("inv_list", inv_list).map_err(|e| e.to_string())?;
+
+        let inv_clr_ref = ctx.inventory.clone();
+        let inv_clear = lua
+            .create_function(move |_, ()| {
+                if let Ok(mut inv) = inv_clr_ref.write() {
+                    inv.clear();
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register inv_clear: {}", e))?;
+        lua.globals().set("inv_clear", inv_clear).map_err(|e| e.to_string())?;
+
+        // 31l. Dialogue API: start_dialogue, close_dialogue, is_dialogue_open, poll_dialogue_choice
+        let dlg_start_ref = ctx.active_dialogue.clone();
+        let start_dialogue = lua
+            .create_function(move |_, (speaker, text, opts_tbl): (String, String, Option<mlua::Table>)| {
+                let mut options = Vec::new();
+                if let Some(t) = opts_tbl {
+                    for v in t.sequence_values::<String>().flatten() {
+                        options.push(v);
+                    }
+                }
+                if let Ok(mut dlg) = dlg_start_ref.write() {
+                    *dlg = Some(DialogueState { speaker, text, options });
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register start_dialogue: {}", e))?;
+        lua.globals().set("start_dialogue", start_dialogue).map_err(|e| e.to_string())?;
+
+        let dlg_close_ref = ctx.active_dialogue.clone();
+        let close_dialogue = lua
+            .create_function(move |_, ()| {
+                if let Ok(mut dlg) = dlg_close_ref.write() {
+                    *dlg = None;
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register close_dialogue: {}", e))?;
+        lua.globals().set("close_dialogue", close_dialogue).map_err(|e| e.to_string())?;
+
+        let dlg_open_ref = ctx.active_dialogue.clone();
+        let is_dialogue_open = lua
+            .create_function(move |_, ()| {
+                Ok(dlg_open_ref.read().map(|d| d.is_some()).unwrap_or(false))
+            })
+            .map_err(|e| format!("Failed to register is_dialogue_open: {}", e))?;
+        lua.globals().set("is_dialogue_open", is_dialogue_open).map_err(|e| e.to_string())?;
+
+        let dlg_poll_ref = ctx.pending_dialogue_choices.clone();
+        let poll_dialogue_choice = lua
+            .create_function(move |_, ()| {
+                if let Ok(mut q) = dlg_poll_ref.lock() {
+                    if !q.is_empty() {
+                        return Ok(Some(q.remove(0)));
+                    }
+                }
+                Ok(None::<String>)
+            })
+            .map_err(|e| format!("Failed to register poll_dialogue_choice: {}", e))?;
+        lua.globals().set("poll_dialogue_choice", poll_dialogue_choice).map_err(|e| e.to_string())?;
+
+        // 31m. set_atmosphere_preset(preset_name)
+        let env_preset_ref = ctx.pending_environment.clone();
+        let set_atmosphere_preset = lua
+            .create_function(move |_, preset: String| {
+                let mut env = crate::assets::EnvironmentDef::default();
+                match preset.trim().to_lowercase().as_str() {
+                    "panopticon_night" => {
+                        env.sky_mode = "night".to_string();
+                        env.zenith_color = [0.02, 0.03, 0.06];
+                        env.horizon_color = [0.05, 0.08, 0.14];
+                        env.fog_color = [0.03, 0.05, 0.09];
+                        env.fog_density = 0.018;
+                        env.time_of_day = Some(23.0);
+                    }
+                    "cyber_rain" => {
+                        env.sky_mode = "gradient".to_string();
+                        env.zenith_color = [0.04, 0.05, 0.10];
+                        env.horizon_color = [0.10, 0.18, 0.28];
+                        env.fog_color = [0.06, 0.11, 0.18];
+                        env.fog_density = 0.028;
+                        env.time_of_day = Some(21.5);
+                    }
+                    "noon_clear" => {
+                        env.sky_mode = "gradient".to_string();
+                        env.zenith_color = [0.22, 0.48, 0.85];
+                        env.horizon_color = [0.62, 0.78, 0.94];
+                        env.fog_color = [0.65, 0.78, 0.90];
+                        env.fog_density = 0.004;
+                        env.time_of_day = Some(13.0);
+                    }
+                    "industrial_hazard" => {
+                        env.sky_mode = "gradient".to_string();
+                        env.zenith_color = [0.14, 0.07, 0.04];
+                        env.horizon_color = [0.35, 0.16, 0.07];
+                        env.fog_color = [0.24, 0.12, 0.06];
+                        env.fog_density = 0.025;
+                        env.time_of_day = Some(18.0);
+                    }
+                    "deep_space" => {
+                        env.sky_mode = "stars".to_string();
+                        env.zenith_color = [0.005, 0.006, 0.012];
+                        env.horizon_color = [0.01, 0.015, 0.03];
+                        env.fog_color = [0.005, 0.006, 0.012];
+                        env.fog_density = 0.002;
+                        env.time_of_day = Some(0.0);
+                    }
+                    _ => return Ok(false),
+                }
+                if let Ok(mut pending) = env_preset_ref.lock() {
+                    *pending = Some(env);
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register set_atmosphere_preset: {}", e))?;
+        lua.globals().set("set_atmosphere_preset", set_atmosphere_preset).map_err(|e| e.to_string())?;
+
+        // 31n. cam_set_fov(fov_deg, [smooth_speed])
+        let fov_ref = ctx.pending_cam_fov.clone();
+        let cam_set_fov = lua
+            .create_function(move |_, (fov_deg, smooth_speed): (f32, Option<f32>)| {
+                if let Ok(mut f) = fov_ref.lock() {
+                    *f = Some((fov_deg.clamp(20.0, 120.0), smooth_speed.unwrap_or(8.0).max(0.5)));
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register cam_set_fov: {}", e))?;
+        lua.globals().set("cam_set_fov", cam_set_fov).map_err(|e| e.to_string())?;
+
+        // 31o. Health API: set_max_health, damage_entity, heal_entity, get_health
+        let hp_set_ref = ctx.entity_health.clone();
+        let set_max_health = lua
+            .create_function(move |_, (id, max_hp): (String, f32)| {
+                let m = max_hp.max(1.0);
+                if let Ok(mut map) = hp_set_ref.write() {
+                    map.insert(id, (m, m));
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register set_max_health: {}", e))?;
+        lua.globals().set("set_max_health", set_max_health).map_err(|e| e.to_string())?;
+
+        let hp_dmg_ref = ctx.entity_health.clone();
+        let hp_evt_ref = ctx.pending_events.clone();
+        let damage_entity = lua
+            .create_function(move |_, (id, amount, source_id): (String, f32, Option<String>)| {
+                let mut new_hp = 0.0_f32;
+                let mut died = false;
+                if let Ok(mut map) = hp_dmg_ref.write() {
+                    let entry = map.entry(id.clone()).or_insert((100.0, 100.0));
+                    let prev = entry.0;
+                    entry.0 = (entry.0 - amount.max(0.0)).max(0.0);
+                    new_hp = entry.0;
+                    died = prev > 0.0 && new_hp <= 0.0;
+                }
+                if let Ok(mut evs) = hp_evt_ref.lock() {
+                    evs.push((
+                        "entity_damaged".to_string(),
+                        serde_json::json!({ "id": id, "amount": amount, "hp": new_hp, "source": source_id }),
+                    ));
+                    if died {
+                        evs.push(("entity_died".to_string(), serde_json::json!({ "id": id, "source": source_id })));
+                    }
+                }
+                Ok(new_hp)
+            })
+            .map_err(|e| format!("Failed to register damage_entity: {}", e))?;
+        lua.globals().set("damage_entity", damage_entity).map_err(|e| e.to_string())?;
+
+        let hp_heal_ref = ctx.entity_health.clone();
+        let heal_entity = lua
+            .create_function(move |_, (id, amount): (String, f32)| {
+                let mut new_hp = 0.0_f32;
+                if let Ok(mut map) = hp_heal_ref.write() {
+                    let entry = map.entry(id).or_insert((100.0, 100.0));
+                    entry.0 = (entry.0 + amount.max(0.0)).min(entry.1);
+                    new_hp = entry.0;
+                }
+                Ok(new_hp)
+            })
+            .map_err(|e| format!("Failed to register heal_entity: {}", e))?;
+        lua.globals().set("heal_entity", heal_entity).map_err(|e| e.to_string())?;
+
+        let hp_get_ref = ctx.entity_health.clone();
+        let get_health = lua
+            .create_function(move |_, id: String| {
+                if let Ok(map) = hp_get_ref.read() {
+                    if let Some(&(cur, max)) = map.get(&id) {
+                        return Ok((cur, max));
+                    }
+                }
+                Ok((0.0_f32, 0.0_f32))
+            })
+            .map_err(|e| format!("Failed to register get_health: {}", e))?;
+        lua.globals().set("get_health", get_health).map_err(|e| e.to_string())?;
+
+        // 31p. can_see_entity(from_id, to_id, fov_deg, max_dist) -> bool
+        let cse_poses_ref = ctx.entity_poses.clone();
+        let cse_ray_ref = ctx.physics_raycaster.clone();
+        let can_see_entity = lua
+            .create_function(move |_, (from_id, to_id, fov_deg, max_dist): (String, String, f32, f32)| {
+                let (from_pos, from_rot, to_pos) = {
+                    let Ok(poses) = cse_poses_ref.read() else { return Ok(false); };
+                    let Some(&(fp, fr)) = poses.get(&from_id) else { return Ok(false); };
+                    let Some(&(tp, _)) = poses.get(&to_id) else { return Ok(false); };
+                    (fp, fr, tp)
+                };
+                let eye = glam::Vec3::new(from_pos[0], from_pos[1] + 1.4, from_pos[2]);
+                let target = glam::Vec3::new(to_pos[0], to_pos[1] + 1.1, to_pos[2]);
+                let delta = target - eye;
+                let dist = delta.length();
+                if dist > max_dist || dist < 1e-4 {
+                    return Ok(dist < 1e-4);
+                }
+                let dir = delta / dist;
+                let rot_mat = glam::Mat3::from_euler(glam::EulerRot::YXZ, from_rot[1], from_rot[0], from_rot[2]);
+                let forward = (rot_mat * glam::Vec3::Z).normalize_or_zero();
+                let half_fov_cos = (fov_deg.clamp(5.0, 360.0) * 0.5).to_radians().cos();
+                if forward.dot(dir) < half_fov_cos {
+                    return Ok(false);
+                }
+                if let Ok(guard) = cse_ray_ref.read() {
+                    if let Some(raycaster) = guard.as_ref() {
+                        let qp = raycaster.broad_phase.as_query_pipeline(
+                            raycaster.narrow_phase.query_dispatcher(),
+                            &raycaster.rigid_body_set,
+                            &raycaster.collider_set,
+                            rapier3d::pipeline::QueryFilter::default().exclude_sensors(),
+                        );
+                        let ray = rapier3d::geometry::Ray::new(eye, dir);
+                        if let Some((_ch, toi)) = qp.cast_ray(&ray, dist - 0.35, true) {
+                            if toi > 0.25 && toi < dist - 0.35 {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register can_see_entity: {}", e))?;
+        lua.globals().set("can_see_entity", can_see_entity).map_err(|e| e.to_string())?;
+
+        // 31q. ui_minimap(id, x, y, size, [range], [player_id])
+        let mm_ui_ref = ctx.game_ui_elements.clone();
+        let ui_minimap = lua
+            .create_function(move |_, (id, x, y, size, range, player_id): (String, f32, f32, f32, Option<f32>, Option<String>)| {
+                if let Ok(mut list) = mm_ui_ref.write() {
+                    let elem = crate::game_ui::UiElement::Minimap {
+                        id: id.clone(),
+                        x,
+                        y,
+                        size: size.max(48.0),
+                        range: range.unwrap_or(28.0).max(5.0),
+                        player_id: player_id.unwrap_or_else(|| "player".to_string()),
+                    };
+                    if let Some(pos) = list.iter().position(|e| e.id() == id) {
+                        list[pos] = elem;
+                    } else {
+                        list.push(elem);
+                    }
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register ui_minimap: {}", e))?;
+        lua.globals().set("ui_minimap", ui_minimap).map_err(|e| e.to_string())?;
 
         // 32. spawn_floating_text(x, y, z, text, [r], [g], [b], [lifetime])
         let float_texts_ref = ctx.floating_texts.clone();
@@ -3286,6 +4074,40 @@ impl ScriptComponent {
             .map_err(|e| format!("Failed to register rig_trigger_recoil: {}", e))?;
         lua.globals().set("rig_trigger_recoil", rig_trigger_recoil).map_err(|e| e.to_string())?;
 
+        // 63b. rig_attach_part(entity_id, bone_name, part_entity_id, [ox, oy, oz])
+        let rig_attach_ref = ctx.pending_rig_commands.clone();
+        let rig_attach_part = lua
+            .create_function(
+                move |_, (entity_id, bone_name, part_entity_id, ox, oy, oz): (String, String, String, Option<f32>, Option<f32>, Option<f32>)| {
+                    if let Ok(mut cmds) = rig_attach_ref.lock() {
+                        cmds.push(RigCommand::AttachPart {
+                            entity_id,
+                            bone_name,
+                            part_entity_id,
+                            offset: [ox.unwrap_or(0.0), oy.unwrap_or(0.0), oz.unwrap_or(0.0)],
+                        });
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| format!("Failed to register rig_attach_part: {}", e))?;
+        lua.globals().set("rig_attach_part", rig_attach_part).map_err(|e| e.to_string())?;
+
+        // 63c. rig_detach_part(entity_id, part_entity_id)
+        let rig_detach_ref = ctx.pending_rig_commands.clone();
+        let rig_detach_part = lua
+            .create_function(move |_, (entity_id, part_entity_id): (String, String)| {
+                if let Ok(mut cmds) = rig_detach_ref.lock() {
+                    cmds.push(RigCommand::DetachPart {
+                        entity_id,
+                        part_entity_id,
+                    });
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register rig_detach_part: {}", e))?;
+        lua.globals().set("rig_detach_part", rig_detach_part).map_err(|e| e.to_string())?;
+
         // 64. solve_ik_2bone(rx, ry, rz, tx, ty, tz, len1, len2) -> table
         let solve_ik_2bone = lua
             .create_function(move |lua, (rx, ry, rz, tx, ty, tz, len1, len2): (f32, f32, f32, f32, f32, f32, f32, f32)| {
@@ -3465,7 +4287,141 @@ impl ScriptComponent {
             .map_err(|e| format!("Failed to register voxel_is_solid: {}", e))?;
         lua.globals().set("voxel_is_solid", voxel_is_solid).map_err(|e| e.to_string())?;
 
+        // 73b. smooth_voxel_generate([width_chunks], [depth_chunks], [seed], [name])
+        let smooth_ref_gen = ctx.active_smooth_world.clone();
+        let smooth_voxel_generate_fn = lua
+            .create_function(move |_, (w, d, seed, name): (Option<i32>, Option<i32>, Option<u32>, Option<String>)| {
+                let wc = w.unwrap_or(6).clamp(1, 16);
+                let dc = d.unwrap_or(6).clamp(1, 16);
+                let s = seed.unwrap_or(4242);
+                let n = name.unwrap_or_else(|| "elysia".to_string());
+                let mut world = crate::smooth_voxel::SmoothVoxelWorld::generate(&n, wc, dc, s);
+                let keys: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
+                for k in keys {
+                    world.dirty_chunks.insert(k);
+                }
+                if let Ok(mut lock) = smooth_ref_gen.write() {
+                    *lock = Some(world);
+                }
+                Ok(true)
+            })
+            .map_err(|e| format!("Failed to register smooth_voxel_generate: {}", e))?;
+        lua.globals().set("smooth_voxel_generate", smooth_voxel_generate_fn).map_err(|e| e.to_string())?;
+
+        // 73c. smooth_voxel_raycast(ox, oy, oz, dx, dy, dz, max_dist) -> table
+        let smooth_ref_ray = ctx.active_smooth_world.clone();
+        let smooth_voxel_raycast_fn = lua
+            .create_function(move |lua, (ox, oy, oz, dx, dy, dz, max_dist): (f32, f32, f32, f32, f32, f32, f32)| {
+                let hit_opt = if let Ok(lock) = smooth_ref_ray.read() {
+                    lock.as_ref().and_then(|w| w.raycast(ox, oy, oz, dx, dy, dz, max_dist))
+                } else {
+                    None
+                };
+                let tbl = lua.create_table()?;
+                if let Some(hit) = hit_opt {
+                    tbl.set("hit", true)?;
+                    tbl.set("x", hit.x)?;
+                    tbl.set("y", hit.y)?;
+                    tbl.set("z", hit.z)?;
+                    tbl.set("nx", hit.nx)?;
+                    tbl.set("ny", hit.ny)?;
+                    tbl.set("nz", hit.nz)?;
+                    tbl.set("dist", hit.dist)?;
+                } else {
+                    tbl.set("hit", false)?;
+                }
+                Ok(tbl)
+            })
+            .map_err(|e| format!("Failed to register smooth_voxel_raycast: {}", e))?;
+        lua.globals().set("smooth_voxel_raycast", smooth_voxel_raycast_fn).map_err(|e| e.to_string())?;
+
+        // 73d. smooth_voxel_sculpt(x, y, z, radius, strength, mat_id, [mode])
+        let smooth_ref_sculpt = ctx.active_smooth_world.clone();
+        let smooth_voxel_sculpt_fn = lua
+            .create_function(move |_, (x, y, z, radius, strength, mat_id, mode): (f32, f32, f32, f32, f32, Option<u8>, Option<String>)| {
+                let m_id = mat_id.unwrap_or(1);
+                let mode_str = mode.unwrap_or_else(|| "dig".to_string());
+                if let Ok(mut lock) = smooth_ref_sculpt.write() {
+                    if let Some(world) = lock.as_mut() {
+                        world.sculpt_sphere(x, y, z, radius, strength, m_id, &mode_str);
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .map_err(|e| format!("Failed to register smooth_voxel_sculpt: {}", e))?;
+        lua.globals().set("smooth_voxel_sculpt", smooth_voxel_sculpt_fn).map_err(|e| e.to_string())?;
+
+        // 73e. smooth_voxel_get_height(x, z) -> number | nil
+        let smooth_ref_h = ctx.active_smooth_world.clone();
+        let smooth_voxel_get_height_fn = lua
+            .create_function(move |_, (x, z): (f32, f32)| {
+                if let Ok(lock) = smooth_ref_h.read() {
+                    if let Some(world) = lock.as_ref() {
+                        return Ok(world.get_surface_height(x, z));
+                    }
+                }
+                Ok(None::<f32>)
+            })
+            .map_err(|e| format!("Failed to register smooth_voxel_get_height: {}", e))?;
+        lua.globals().set("smooth_voxel_get_height", smooth_voxel_get_height_fn).map_err(|e| e.to_string())?;
+
+        // 73f. smooth_voxel_get_biome(x, z) -> string
+        let smooth_ref_b = ctx.active_smooth_world.clone();
+        let smooth_voxel_get_biome_fn = lua
+            .create_function(move |_, (x, z): (f32, f32)| {
+                if let Ok(lock) = smooth_ref_b.read() {
+                    if let Some(world) = lock.as_ref() {
+                        let b = crate::smooth_voxel::sample_biome(x, z, world.seed);
+                        let h = world.get_surface_height(x, z).unwrap_or(12.0);
+                        return Ok(crate::smooth_voxel::biome_name(b, h).to_string());
+                    }
+                }
+                Ok("Emerald Meadow".to_string())
+            })
+            .map_err(|e| format!("Failed to register smooth_voxel_get_biome: {}", e))?;
+        lua.globals().set("smooth_voxel_get_biome", smooth_voxel_get_biome_fn).map_err(|e| e.to_string())?;
+
+        // 73g. smooth_voxel_stream(px, pz, [radius_chunks], [max_per_frame]) -> { loaded = {{cx,cz},...}, unloaded = {{cx,cz},...} }
+        let smooth_ref_stream = ctx.active_smooth_world.clone();
+        let smooth_voxel_stream_fn = lua
+            .create_function(move |lua, (px, pz, radius, max_gen): (f32, f32, Option<i32>, Option<usize>)| {
+                let r = radius.unwrap_or(5);
+                let mg = max_gen.unwrap_or(3);
+                let (loaded, unloaded) = if let Ok(mut lock) = smooth_ref_stream.write() {
+                    if let Some(world) = lock.as_mut() {
+                        world.stream_around(px, pz, r, mg)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let res = lua.create_table()?;
+                let l_tbl = lua.create_table()?;
+                for (i, (cx, cz)) in loaded.into_iter().enumerate() {
+                    let pair = lua.create_table()?;
+                    pair.set(1, cx)?;
+                    pair.set(2, cz)?;
+                    l_tbl.set(i + 1, pair)?;
+                }
+                let u_tbl = lua.create_table()?;
+                for (i, (cx, cz)) in unloaded.into_iter().enumerate() {
+                    let pair = lua.create_table()?;
+                    pair.set(1, cx)?;
+                    pair.set(2, cz)?;
+                    u_tbl.set(i + 1, pair)?;
+                }
+                res.set("loaded", l_tbl)?;
+                res.set("unloaded", u_tbl)?;
+                Ok(res)
+            })
+            .map_err(|e| format!("Failed to register smooth_voxel_stream: {}", e))?;
+        lua.globals().set("smooth_voxel_stream", smooth_voxel_stream_fn).map_err(|e| e.to_string())?;
+
         // 74. save_game(slot_name, data_table) -> bool
+        let sg_inv_ref = ctx.inventory.clone();
+        let sg_obj_ref = ctx.objectives.clone();
         let save_game = lua
             .create_function(move |_, (slot_name, data): (String, mlua::Value)| {
                 let Some(clean_slot) = sanitize_save_slot_name(&slot_name) else {
@@ -3478,7 +4434,20 @@ impl ScriptComponent {
                     return Ok(false);
                 }
                 let save_file = saves_dir.join(format!("{}.json", clean_slot));
-                let json_val = lua_to_json(&data);
+                let mut json_val = lua_to_json(&data);
+                if let Some(obj) = json_val.as_object_mut() {
+                    if let Ok(inv) = sg_inv_ref.read() {
+                        if !inv.is_empty() {
+                            obj.insert("_engine_inventory".to_string(), serde_json::json!(&*inv));
+                        }
+                    }
+                    if let Ok(objs) = sg_obj_ref.read() {
+                        if !objs.is_empty() {
+                            let arr: Vec<_> = objs.iter().map(|o| serde_json::json!({ "id": o.id, "title": o.title, "completed": o.completed })).collect();
+                            obj.insert("_engine_objectives".to_string(), serde_json::Value::Array(arr));
+                        }
+                    }
+                }
                 match serde_json::to_string_pretty(&json_val) {
                     Ok(json_str) => {
                         if let Err(e) = std::fs::write(&save_file, json_str) {
@@ -3498,6 +4467,8 @@ impl ScriptComponent {
         lua.globals().set("save_game", save_game).map_err(|e| e.to_string())?;
 
         // 75. load_game(slot_name) -> table|nil
+        let lg_inv_ref = ctx.inventory.clone();
+        let lg_obj_ref = ctx.objectives.clone();
         let load_game = lua
             .create_function(move |lua, slot_name: String| {
                 let Some(clean_slot) = sanitize_save_slot_name(&slot_name) else {
@@ -3510,13 +4481,33 @@ impl ScriptComponent {
                 }
                 match std::fs::read_to_string(&save_file) {
                     Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
-                        Ok(json_val) => match json_to_lua(lua, &json_val) {
-                            Ok(lua_val) => Ok(lua_val),
-                            Err(e) => {
-                                eprintln!("[LoadGame] Failed to convert JSON to Lua for '{}': {}", clean_slot, e);
-                                Ok(mlua::Value::Nil)
+                        Ok(json_val) => {
+                            if let Some(obj) = json_val.as_object() {
+                                if let Some(inv_map) = obj.get("_engine_inventory").and_then(|v| serde_json::from_value::<HashMap<String, u32>>(v.clone()).ok()) {
+                                    if let Ok(mut inv) = lg_inv_ref.write() {
+                                        *inv = inv_map;
+                                    }
+                                }
+                                if let Some(arr) = obj.get("_engine_objectives").and_then(|v| v.as_array()) {
+                                    if let Ok(mut objs) = lg_obj_ref.write() {
+                                        objs.clear();
+                                        for item in arr {
+                                            if let (Some(id), Some(title)) = (item.get("id").and_then(|x| x.as_str()), item.get("title").and_then(|x| x.as_str())) {
+                                                let completed = item.get("completed").and_then(|x| x.as_bool()).unwrap_or(false);
+                                                objs.push(ObjectiveItem { id: id.to_string(), title: title.to_string(), completed });
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                        },
+                            match json_to_lua(lua, &json_val) {
+                                Ok(lua_val) => Ok(lua_val),
+                                Err(e) => {
+                                    eprintln!("[LoadGame] Failed to convert JSON to Lua for '{}': {}", clean_slot, e);
+                                    Ok(mlua::Value::Nil)
+                                }
+                            }
+                        }
                         Err(e) => {
                             eprintln!("[LoadGame] Corrupt save file '{}': {}", save_file.display(), e);
                             Ok(mlua::Value::Nil)
@@ -5505,5 +6496,141 @@ mod tests {
         assert!((res_tbl.get::<f32>("x").unwrap() - 2.0).abs() < 1e-4);
         assert!(ctx.nav_grid.read().unwrap().is_world_blocked(0.0, 0.0));
         assert_eq!(ctx.pending_rtt_frozen.lock().unwrap().as_slice(), &[("cam_1".to_string(), true)]);
+    }
+
+    #[test]
+    fn test_world_text_and_rig_socket_bindings() {
+        let pressed_keys = Arc::new(RwLock::new(HashSet::new()));
+        let (_, audio_inner) = crate::audio::AudioManager::init();
+        let audio = Arc::new(std::sync::Mutex::new(audio_inner));
+        let ctx = LuaEngineContext::new(pressed_keys, audio);
+
+        let mut comp = ScriptComponent::new("<test_wt_rig>".to_string());
+        let code = r#"
+            set_world_text("sign_1", "PANOPTICON", 0.0, 5.0, -3.0, 1.0, 0.9, 0.3, 1.0, 20.0)
+            rig_attach_part("guard_1", "head", "helmet_prop", 0.0, 0.15, 0.0)
+            rig_detach_part("guard_1", "old_visor")
+        "#;
+        comp.init_from_source(ctx.clone(), code).expect("WorldText/Rig Lua failed");
+
+        {
+            let wt = ctx.world_texts.read().unwrap();
+            assert_eq!(wt.get("sign_1").map(|i| i.text.as_str()), Some("PANOPTICON"));
+        }
+        let cmds = ctx.pending_rig_commands.lock().unwrap();
+        assert_eq!(cmds.len(), 2);
+    }
+
+    #[test]
+    fn test_rtt_fx_prox_audio_shadows_decals_splines_and_objectives() {
+        let pressed_keys = Arc::new(RwLock::new(HashSet::new()));
+        let (_, audio_inner) = crate::audio::AudioManager::init();
+        let audio = Arc::new(std::sync::Mutex::new(audio_inner));
+        let ctx = LuaEngineContext::new(pressed_keys, audio);
+
+        let mut comp = ScriptComponent::new("<test_all_features>".to_string());
+        let code = r#"
+            rtt_set_effect("cam_sec", "night_vision", 0.9)
+            net_send_proximity_audio(1.0, 2.0, 3.0, 25.0, "beep", 660.0, 0.2, 0.8)
+            set_blob_shadow("sh_hero", "hero", 0.7, 0.5, 0.0)
+            spawn_decal(0.0, 0.02, 0.0, 0.0, 1.0, 0.0, 0.5, 0.1, 0.1, 0.1, 0.9, 10.0)
+            cam_spline_play({{0,2,5}, {3,3,4}, {5,2,0}}, {{0,1,0}, {0,1,0}}, 4.0, true)
+            set_interact_prompt("term_1", "E", "Hackear terminal", 2.0, 1.5, -1.0)
+            set_objective("obj_1", "Infiltrarse en la torre", false)
+            set_objective("obj_1", "Infiltrarse en la torre", true)
+        "#;
+        comp.init_from_source(ctx.clone(), code).expect("Lua features script failed");
+
+        assert_eq!(
+            ctx.rtt_effects.read().unwrap().get("cam_sec"),
+            Some(&("night_vision".to_string(), 0.9))
+        );
+        assert_eq!(ctx.pending_net_proximity_audio.lock().unwrap().len(), 1);
+        assert!(ctx.blob_shadows.read().unwrap().contains_key("sh_hero"));
+        assert_eq!(ctx.decals.lock().unwrap().len(), 1);
+        assert!(ctx.pending_cam_spline.lock().unwrap().is_some());
+        assert!(ctx.interact_prompts.read().unwrap().contains_key("term_1"));
+        let objs = ctx.objectives.read().unwrap();
+        assert_eq!(objs.len(), 1);
+        assert!(objs[0].completed);
+    }
+
+    #[test]
+    fn test_inventory_dialogue_debug_nav_and_atmosphere() {
+        let pressed_keys = Arc::new(RwLock::new(HashSet::new()));
+        let (_, audio_inner) = crate::audio::AudioManager::init();
+        let audio = Arc::new(std::sync::Mutex::new(audio_inner));
+        let ctx = LuaEngineContext::new(pressed_keys, audio);
+
+        let mut comp = ScriptComponent::new("<test_tools>".to_string());
+        let code = r#"
+            debug_draw_nav(true)
+            inv_add("keycard", 2)
+            inv_add("medkit", 1)
+            ok_rem = inv_remove("keycard", 1)
+            has_kc = inv_has("keycard", 1)
+            cnt_kc = inv_count("keycard")
+            start_dialogue("Guardia", "Identifícate.", {"Mostrar credencial", "Alejarse"})
+            dlg_open = is_dialogue_open()
+            atmo_ok = set_atmosphere_preset("panopticon_night")
+        "#;
+        comp.init_from_source(ctx.clone(), code).expect("Lua tools script failed");
+
+        let lua_arc = comp.lua.unwrap();
+        let lua = lua_arc.lock().unwrap();
+        assert!(lua.globals().get::<bool>("ok_rem").unwrap());
+        assert!(lua.globals().get::<bool>("has_kc").unwrap());
+        assert_eq!(lua.globals().get::<u32>("cnt_kc").unwrap(), 1);
+        assert!(lua.globals().get::<bool>("dlg_open").unwrap());
+        assert!(lua.globals().get::<bool>("atmo_ok").unwrap());
+        assert!(ctx.debug_draw_nav.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(ctx.pending_environment.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn test_health_fov_minimap_can_see_and_unified_save() {
+        let pressed_keys = Arc::new(RwLock::new(HashSet::new()));
+        let (_, audio_inner) = crate::audio::AudioManager::init();
+        let audio = Arc::new(std::sync::Mutex::new(audio_inner));
+        let ctx = LuaEngineContext::new(pressed_keys, audio);
+        {
+            let mut poses = ctx.entity_poses.write().unwrap();
+            poses.insert("guard".to_string(), ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]));
+            poses.insert("player".to_string(), ([0.0, 0.0, 6.0], [0.0, 0.0, 0.0]));
+            poses.insert("behind".to_string(), ([0.0, 0.0, -6.0], [0.0, 0.0, 0.0]));
+        }
+
+        let mut comp = ScriptComponent::new("<test_gameplay_pack>".to_string());
+        let code = r#"
+            cam_set_fov(75.0, 10.0)
+            set_max_health("player", 120.0)
+            hp_after = damage_entity("player", 35.0, "guard")
+            hp_healed = heal_entity("player", 10.0)
+            cur_hp, max_hp = get_health("player")
+            sees_front = can_see_entity("guard", "player", 90.0, 20.0)
+            sees_back = can_see_entity("guard", "behind", 90.0, 20.0)
+            ui_minimap("mm_1", -170, 16, 150, 30.0, "player")
+            inv_add("passcard", 1)
+            set_objective("o1", "Escape", false)
+            save_ok = save_game("test_unified_slot", { score = 42 })
+            inv_clear()
+            clear_objectives()
+            loaded = load_game("test_unified_slot")
+            has_card_after = inv_has("passcard", 1)
+        "#;
+        comp.init_from_source(ctx.clone(), code).expect("Gameplay pack Lua failed");
+
+        let lua_arc = comp.lua.unwrap();
+        let lua = lua_arc.lock().unwrap();
+        assert!((lua.globals().get::<f32>("hp_after").unwrap() - 85.0).abs() < 1e-4);
+        assert!((lua.globals().get::<f32>("hp_healed").unwrap() - 95.0).abs() < 1e-4);
+        assert!((lua.globals().get::<f32>("cur_hp").unwrap() - 95.0).abs() < 1e-4);
+        assert!((lua.globals().get::<f32>("max_hp").unwrap() - 120.0).abs() < 1e-4);
+        assert!(lua.globals().get::<bool>("sees_front").unwrap());
+        assert!(!lua.globals().get::<bool>("sees_back").unwrap());
+        assert!(lua.globals().get::<bool>("save_ok").unwrap());
+        assert!(lua.globals().get::<bool>("has_card_after").unwrap());
+        assert_eq!(ctx.objectives.read().unwrap().len(), 1);
+        let _ = std::fs::remove_file(get_saves_dir().join("test_unified_slot.json"));
     }
 }

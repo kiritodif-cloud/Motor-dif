@@ -14,6 +14,8 @@ pub struct GameConfig {
     pub width: u32,
     #[serde(default = "default_height", rename = "window_height", alias = "height")]
     pub height: u32,
+    #[serde(default)]
+    pub vtuber_mode: bool,
 }
 
 fn default_title() -> String { "Motor-dif Game".to_string() }
@@ -29,6 +31,7 @@ impl Default for GameConfig {
             fullscreen: false,
             width: default_width(),
             height: default_height(),
+            vtuber_mode: false,
         }
     }
 }
@@ -253,6 +256,13 @@ pub fn export_game(
     fs::copy(&current_exe, &target_exe)
         .map_err(|e| format!("Error al copiar el ejecutable a '{:?}': {}", target_exe, e))?;
 
+    #[cfg(target_os = "windows")]
+    {
+        if let Err(e) = patch_windows_pe_resources(&target_exe, clean_name, &exe_filename) {
+            eprintln!("[Exporter] Warning: could not patch PE resources on '{}': {}", target_exe.display(), e);
+        }
+    }
+
     let mut total_bytes = fs::metadata(&target_exe).map(|m| m.len()).unwrap_or(0);
 
     // 2. Harvest asset dependencies
@@ -293,6 +303,7 @@ pub fn export_game(
         fullscreen,
         width: 1280,
         height: 720,
+        vtuber_mode: false,
     };
     let json_content = serde_json::to_string_pretty(&game_config)
         .map_err(|e| format!("Error serializando game_config.json: {}", e))?;
@@ -305,6 +316,21 @@ pub fn export_game(
     let game_json_path = out_dir.join("game.json");
     let _ = fs::write(&game_json_path, &json_content);
 
+    // Ensure assets/icon.png is copied if present so standalone window icon works automatically
+    let src_icon_png = resolve_asset_path("assets/icon.png")
+        .unwrap_or_else(|| PathBuf::from("assets/icon.png"));
+    if src_icon_png.is_file() {
+        let dst_icon_png = out_dir.join("assets").join("icon.png");
+        if let Some(parent) = dst_icon_png.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if !dst_icon_png.exists() {
+            if let Ok(b) = fs::copy(&src_icon_png, &dst_icon_png) {
+                total_bytes += b;
+            }
+        }
+    }
+
     let total_mb = format!("{:.2} MB", total_bytes as f64 / (1024.0 * 1024.0));
 
     Ok(ExportResult {
@@ -314,6 +340,306 @@ pub fn export_game(
         asset_count,
         exe_name: exe_filename,
     })
+}
+
+#[cfg(target_os = "windows")]
+mod win_pe {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    const RT_ICON: *const u16 = 3usize as *const u16;
+    const RT_GROUP_ICON: *const u16 = 14usize as *const u16;
+    const RT_VERSION: *const u16 = 16usize as *const u16;
+    const LANG_EN_US: u16 = 0x0409;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn BeginUpdateResourceW(pFileName: *const u16, bDeleteExistingResources: i32) -> isize;
+        fn UpdateResourceW(
+            hUpdate: isize,
+            lpType: *const u16,
+            lpName: *const u16,
+            wLanguage: u16,
+            lpData: *const u8,
+            cb: u32,
+        ) -> i32;
+        fn EndUpdateResourceW(hUpdate: isize, fDiscard: i32) -> i32;
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn push_wide_nul(buf: &mut Vec<u8>, s: &str) {
+        for w in s.encode_utf16().chain(std::iter::once(0)) {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    fn pad4(buf: &mut Vec<u8>) {
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    }
+
+    fn build_string_node(key: &str, value: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let val_words: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        push_u16(&mut buf, 0);
+        push_u16(&mut buf, val_words.len() as u16);
+        push_u16(&mut buf, 1);
+        push_wide_nul(&mut buf, key);
+        pad4(&mut buf);
+        for w in val_words {
+            push_u16(&mut buf, w);
+        }
+        let len = buf.len() as u16;
+        buf[0..2].copy_from_slice(&len.to_le_bytes());
+        buf
+    }
+
+    pub fn build_vs_version_info(app_name: &str, exe_name: &str) -> Vec<u8> {
+        let mut str_table = Vec::new();
+        push_u16(&mut str_table, 0);
+        push_u16(&mut str_table, 0);
+        push_u16(&mut str_table, 1);
+        push_wide_nul(&mut str_table, "040904b0");
+        pad4(&mut str_table);
+
+        let entries = [
+            ("CompanyName", "Motor-dif"),
+            ("FileDescription", app_name),
+            ("FileVersion", "1.0.0.0"),
+            ("InternalName", app_name),
+            ("OriginalFilename", exe_name),
+            ("ProductName", app_name),
+            ("ProductVersion", "1.0.0.0"),
+        ];
+        for (k, v) in entries {
+            pad4(&mut str_table);
+            str_table.extend_from_slice(&build_string_node(k, v));
+        }
+        let st_len = str_table.len() as u16;
+        str_table[0..2].copy_from_slice(&st_len.to_le_bytes());
+
+        let mut sfi = Vec::new();
+        push_u16(&mut sfi, 0);
+        push_u16(&mut sfi, 0);
+        push_u16(&mut sfi, 1);
+        push_wide_nul(&mut sfi, "StringFileInfo");
+        pad4(&mut sfi);
+        sfi.extend_from_slice(&str_table);
+        let sfi_len = sfi.len() as u16;
+        sfi[0..2].copy_from_slice(&sfi_len.to_le_bytes());
+
+        let mut var = Vec::new();
+        push_u16(&mut var, 0);
+        push_u16(&mut var, 4);
+        push_u16(&mut var, 0);
+        push_wide_nul(&mut var, "Translation");
+        pad4(&mut var);
+        push_u16(&mut var, 0x0409);
+        push_u16(&mut var, 0x04B0);
+        let var_len = var.len() as u16;
+        var[0..2].copy_from_slice(&var_len.to_le_bytes());
+
+        let mut vfi = Vec::new();
+        push_u16(&mut vfi, 0);
+        push_u16(&mut vfi, 0);
+        push_u16(&mut vfi, 1);
+        push_wide_nul(&mut vfi, "VarFileInfo");
+        pad4(&mut vfi);
+        vfi.extend_from_slice(&var);
+        let vfi_len = vfi.len() as u16;
+        vfi[0..2].copy_from_slice(&vfi_len.to_le_bytes());
+
+        let mut root = Vec::new();
+        push_u16(&mut root, 0);
+        push_u16(&mut root, 52);
+        push_u16(&mut root, 0);
+        push_wide_nul(&mut root, "VS_VERSION_INFO");
+        pad4(&mut root);
+
+        push_u32(&mut root, 0xFEEF_04BD);
+        push_u32(&mut root, 0x0001_0000);
+        push_u32(&mut root, 0x0001_0000);
+        push_u32(&mut root, 0x0000_0000);
+        push_u32(&mut root, 0x0001_0000);
+        push_u32(&mut root, 0x0000_0000);
+        push_u32(&mut root, 0x0000_003F);
+        push_u32(&mut root, 0x0000_0000);
+        push_u32(&mut root, 0x0004_0004);
+        push_u32(&mut root, 0x0000_0001);
+        push_u32(&mut root, 0x0000_0000);
+        push_u32(&mut root, 0x0000_0000);
+        push_u32(&mut root, 0x0000_0000);
+
+        pad4(&mut root);
+        root.extend_from_slice(&sfi);
+        pad4(&mut root);
+        root.extend_from_slice(&vfi);
+
+        let root_len = root.len() as u16;
+        root[0..2].copy_from_slice(&root_len.to_le_bytes());
+        root
+    }
+
+    pub fn patch_exe(exe_path: &Path, app_name: &str, exe_name: &str) -> Result<(), String> {
+        let wide_path = to_wide_nul(&exe_path.to_string_lossy());
+        let handle = unsafe { BeginUpdateResourceW(wide_path.as_ptr(), 0) };
+        if handle == 0 {
+            return Err(format!(
+                "BeginUpdateResourceW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        let ver_bytes = build_vs_version_info(app_name, exe_name);
+        let ok_ver = unsafe {
+            UpdateResourceW(
+                handle,
+                RT_VERSION,
+                1usize as *const u16,
+                LANG_EN_US,
+                ver_bytes.as_ptr(),
+                ver_bytes.len() as u32,
+            )
+        };
+        if ok_ver == 0 {
+            unsafe { EndUpdateResourceW(handle, 1) };
+            return Err(format!(
+                "UpdateResourceW(RT_VERSION) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        // Optional icon injection from assets/icon.ico, or auto-converted from assets/icon.png
+        let ico_candidates = [
+            exe_path.parent().map(|p| p.join("assets").join("icon.ico")),
+            Some(Path::new("assets/icon.ico").to_path_buf()),
+        ];
+        let png_candidates = [
+            exe_path.parent().map(|p| p.join("assets").join("icon.png")),
+            Some(Path::new("assets/icon.png").to_path_buf()),
+        ];
+        let resolved_ico: Option<Vec<u8>> = ico_candidates
+            .into_iter()
+            .flatten()
+            .find_map(|p| std::fs::read(p).ok())
+            .or_else(|| {
+                png_candidates
+                    .into_iter()
+                    .flatten()
+                    .find_map(|p| build_ico_from_png(&p).ok())
+            });
+
+        if let Some(ico_bytes) = resolved_ico {
+            if ico_bytes.len() >= 6 {
+                let ico_type = u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]);
+                let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]) as usize;
+                if ico_type == 1 && count > 0 && ico_bytes.len() >= 6 + count * 16 {
+                    let mut grp = Vec::with_capacity(6 + count * 14);
+                    grp.extend_from_slice(&ico_bytes[0..6]);
+                    for i in 0..count {
+                        let e_off = 6 + i * 16;
+                        let img_size = u32::from_le_bytes([
+                            ico_bytes[e_off + 8],
+                            ico_bytes[e_off + 9],
+                            ico_bytes[e_off + 10],
+                            ico_bytes[e_off + 11],
+                        ]) as usize;
+                        let img_off = u32::from_le_bytes([
+                            ico_bytes[e_off + 12],
+                            ico_bytes[e_off + 13],
+                            ico_bytes[e_off + 14],
+                            ico_bytes[e_off + 15],
+                        ]) as usize;
+                        if img_off + img_size <= ico_bytes.len() {
+                            let icon_id = (i + 1) as u16;
+                            unsafe {
+                                UpdateResourceW(
+                                    handle,
+                                    RT_ICON,
+                                    icon_id as usize as *const u16,
+                                    LANG_EN_US,
+                                    ico_bytes[img_off..img_off + img_size].as_ptr(),
+                                    img_size as u32,
+                                );
+                            }
+                            grp.extend_from_slice(&ico_bytes[e_off..e_off + 12]);
+                            grp.extend_from_slice(&icon_id.to_le_bytes());
+                        }
+                    }
+                    unsafe {
+                        UpdateResourceW(
+                            handle,
+                            RT_GROUP_ICON,
+                            1usize as *const u16,
+                            LANG_EN_US,
+                            grp.as_ptr(),
+                            grp.len() as u32,
+                        );
+                    }
+                }
+            }
+        }
+
+        let ok_end = unsafe { EndUpdateResourceW(handle, 0) };
+        if ok_end == 0 {
+            return Err(format!(
+                "EndUpdateResourceW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Converts a PNG image into an in-memory 256x256 PNG-compressed `.ico` buffer.
+    fn build_ico_from_png(png_path: &Path) -> Result<Vec<u8>, String> {
+        let img = image::open(png_path).map_err(|e| e.to_string())?;
+        let rgba = img
+            .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        let mut png_bytes = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut png_bytes);
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut cursor, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+
+        // ICONDIR (6 bytes) + ICONDIRENTRY (16 bytes) + PNG payload
+        let mut ico = Vec::with_capacity(22 + png_bytes.len());
+        ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // type = 1 (icon)
+        ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+        ico.push(0); // width 0 => 256
+        ico.push(0); // height 0 => 256
+        ico.push(0); // color count
+        ico.push(0); // reserved
+        ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+        ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        ico.extend_from_slice(&(png_bytes.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes()); // offset
+        ico.extend_from_slice(&png_bytes);
+        Ok(ico)
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn patch_windows_pe_resources(
+    exe_path: &Path,
+    app_name: &str,
+    exe_name: &str,
+) -> Result<(), String> {
+    win_pe::patch_exe(exe_path, app_name, exe_name)
 }
 
 #[allow(dead_code)]
@@ -354,6 +680,7 @@ mod tests {
             fullscreen: true,
             width: 1920,
             height: 1080,
+            vtuber_mode: false,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(json.contains("\"window_width\":1920"));
@@ -466,6 +793,23 @@ mod tests {
 
         // Unused file must NOT be harvested
         assert!(!harvested.contains(&unused_file));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_patch_windows_pe_resources() {
+        let temp_dir = std::env::temp_dir().join("motor_dif_pe_patch_test");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let src_exe = std::env::current_exe().unwrap();
+        let dst_exe = temp_dir.join("MiJuegoTest.exe");
+        fs::copy(&src_exe, &dst_exe).unwrap();
+
+        patch_windows_pe_resources(&dst_exe, "Mi Juego Test", "MiJuegoTest.exe")
+            .expect("PE resource patching should succeed");
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
